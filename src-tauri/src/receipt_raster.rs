@@ -64,6 +64,10 @@ const QR_MIN_QUIET_DOTS: usize = 24;
 /// de 5 o QR só gasta bobina (um QR da NFC-e de 49 módulos sai com ~31 mm).
 const QR_MIN_MODULE_DOTS: usize = 3;
 const QR_MAX_MODULE_DOTS: usize = 5;
+/// Módulo MÁXIMO do QR do ENTREGADOR na comanda (bloco `qr` com `large: true`): 8 pontos = 1 mm.
+/// O QR dele tem 25 módulos (versão 2): 200 pontos = 25 mm, lido de longe por celular barato, e
+/// com a zona de silêncio cabe na bobina de 58 mm (264 de 368 pontos). O cupom fiscal não muda.
+const QR_DELIVERY_MAX_MODULE_DOTS: usize = 8;
 /// Lados possíveis de um QR: versão 1 (21 módulos) a 40 (177), de 4 em 4.
 const QR_MIN_SIZE: usize = 21;
 const QR_MAX_SIZE: usize = 177;
@@ -127,6 +131,10 @@ pub enum Block {
         modules: Vec<String>,
         #[serde(default = "center_align")]
         align: Align,
+        /// QR do ENTREGADOR (comanda): módulo de até `QR_DELIVERY_MAX_MODULE_DOTS`. Ausente = o
+        /// QR do cupom fiscal, como sempre (até `QR_MAX_MODULE_DOTS`).
+        #[serde(default)]
+        large: bool,
     },
 }
 
@@ -142,7 +150,12 @@ fn qr_quiet_dots(size: usize, dots: usize) -> usize {
 
 /// O MAIOR módulo (de 5 a 3 pontos) com que o QR e a zona de silêncio cabem em `avail` pontos.
 fn qr_module_dots(size: usize, avail: usize) -> Option<usize> {
-    (QR_MIN_MODULE_DOTS..=QR_MAX_MODULE_DOTS)
+    qr_module_dots_up_to(size, avail, QR_MAX_MODULE_DOTS)
+}
+
+/// O MAIOR módulo (de `max` a 3 pontos) com que o QR e a zona de silêncio cabem em `avail`.
+fn qr_module_dots_up_to(size: usize, avail: usize, max: usize) -> Option<usize> {
+    (QR_MIN_MODULE_DOTS..=max)
         .rev()
         .find(|&dots| size * dots + 2 * qr_quiet_dots(size, dots) <= avail)
 }
@@ -441,7 +454,7 @@ pub fn render_layout(layout: &Layout, width_cols: i32, font_pt: f64) -> Result<C
                 }
                 y += (scale.y * LINE_HEIGHT).ceil();
             }
-            Block::Qr { modules, align } => {
+            Block::Qr { modules, align, large } => {
                 let size = modules.len();
                 if !(QR_MIN_SIZE..=QR_MAX_SIZE).contains(&size) || (size - QR_MIN_SIZE) % 4 != 0 {
                     return Err(format!("QR Code com tamanho invalido ({size} modulos)"));
@@ -452,7 +465,9 @@ pub fn render_layout(layout: &Layout, width_cols: i32, font_pt: f64) -> Result<C
                 {
                     return Err("QR Code com linha invalida".to_string());
                 }
-                let Some(dots) = qr_module_dots(size, width - 2 * SIDE_MARGIN) else {
+                let avail = width - 2 * SIDE_MARGIN;
+                let cabe = if *large { qr_module_dots_up_to(size, avail, QR_DELIVERY_MAX_MODULE_DOTS) } else { qr_module_dots(size, avail) };
+                let Some(dots) = cabe else {
                     return Err(format!("QR Code de {size} modulos nao cabe na bobina de {cols} colunas"));
                 };
                 let side = size * dots;
@@ -493,6 +508,14 @@ pub fn build_escpos_graphic(layout_json: &str, width_cols: i32, font_pt: f64) ->
     let mut out: Vec<u8> = Vec::with_capacity(rows.len() * bytes_per_row + 64);
     out.extend_from_slice(&[0x1B, 0x40]); // ESC @ — inicializa
     out.extend_from_slice(&[0x1B, 0x61, 0x00]); // ESC a 0 — alinhado à esquerda
+    push_raster_bands(&mut out, bytes_per_row, &rows);
+    out.extend_from_slice(b"\n\n\n\n");
+    out.extend_from_slice(&[0x1D, 0x56, 0x42, 0x00]); // GS V 66 0 — corte parcial
+    Ok(out)
+}
+
+/// O bitmap em bandas `GS v 0` (modo normal), de `RASTER_BAND_ROWS` linhas cada.
+fn push_raster_bands(out: &mut Vec<u8>, bytes_per_row: usize, rows: &[Vec<u8>]) {
     for band in rows.chunks(RASTER_BAND_ROWS) {
         let h = band.len();
         out.extend_from_slice(&[0x1D, 0x76, 0x30, 0x00]); // GS v 0, modo normal
@@ -504,8 +527,89 @@ pub fn build_escpos_graphic(layout_json: &str, width_cols: i32, font_pt: f64) ->
             out.extend_from_slice(row);
         }
     }
-    out.extend_from_slice(b"\n\n\n\n");
-    out.extend_from_slice(&[0x1D, 0x56, 0x42, 0x00]); // GS V 66 0 — corte parcial
+}
+
+/// O fecho de toda comanda do modo texto, como `build_escpos` (main.rs) o escreve: avanço de
+/// papel e corte parcial (`GS V 66 0`).
+pub const ESCPOS_FEED_AND_CUT: [u8; 8] = [b'\n', b'\n', b'\n', b'\n', 0x1D, 0x56, 0x42, 0x00];
+
+/// A comanda do MODO TEXTO com o QR do ENTREGADOR (imagem) entre o texto e o corte: UMA
+/// comanda, UM corte. `build_text` é o montador do texto (`build_escpos` de main.rs); fica do
+/// lado de fora só porque main.rs não compila sem o Tauri, e assim esta regra roda no
+/// `cargo test` de `raster-tests`.
+///
+/// Sem QR (ou QR que falha) = EXATAMENTE `build_text(content)`, os bytes de sempre. Com QR, o
+/// texto é montado SEM as quebras de linha do fim (o app soma três ao conteúdo, para o avanço
+/// antes do corte): o QR vem logo depois da última linha, como no celular, e o avanço fica
+/// depois dele, no fecho. Se o fecho de `build_text` um dia mudar, a comanda sai sem o QR,
+/// nunca cortada no meio.
+pub fn escpos_text_with_qr(
+    content: &str,
+    qr: Option<&[String]>,
+    width_cols: i32,
+    build_text: impl Fn(&str) -> Vec<u8>,
+) -> Vec<u8> {
+    let Some(modules) = qr else {
+        return build_text(content);
+    };
+    let Ok(qr_bytes) = qr_raster_escpos(modules, width_cols) else {
+        return build_text(content);
+    };
+    let mut bytes = build_text(content.trim_end_matches(['\n', '\r']));
+    if !bytes.ends_with(&ESCPOS_FEED_AND_CUT) {
+        return build_text(content);
+    }
+    let fecho = bytes.split_off(bytes.len() - ESCPOS_FEED_AND_CUT.len());
+    bytes.extend_from_slice(&qr_bytes);
+    bytes.extend_from_slice(&fecho);
+    bytes
+}
+
+// ---------------------------------------------------------------------------------------------
+// QR DO ENTREGADOR NA COMANDA (roteirização, fase 2). Na comanda o QR é OPCIONAL: falhou o QR,
+// a comanda sai IGUAL, sem ele. É o contrário do cupom fiscal (sem QR o cupom não vale), e por
+// isso o cupom continua chamando `build_escpos_graphic` direto, onde QR torto é erro.
+// ---------------------------------------------------------------------------------------------
+
+/// Comanda em MODO GRÁFICO com o QR opcional: se o documento não desenha por causa de um bloco
+/// `qr` (matriz torta, que não cabe, bloco malformado), desenha de novo SEM os blocos `qr`. Sem
+/// bloco `qr` no documento, é exatamente `build_escpos_graphic` (o erro continua sendo erro, e
+/// quem chama cai no modo texto como sempre).
+pub fn build_escpos_graphic_qr_optional(layout_json: &str, width_cols: i32, font_pt: f64) -> Result<Vec<u8>, String> {
+    match build_escpos_graphic(layout_json, width_cols, font_pt) {
+        Ok(bytes) => Ok(bytes),
+        Err(err) => match layout_without_qr(layout_json) {
+            Some(sem_qr) => build_escpos_graphic(&sem_qr, width_cols, font_pt),
+            None => Err(err),
+        },
+    }
+}
+
+/// O documento sem os blocos `qr`. `None` = não havia bloco `qr` (ou o JSON nem é um documento).
+fn layout_without_qr(layout_json: &str) -> Option<String> {
+    let mut value: serde_json::Value = serde_json::from_str(layout_json).ok()?;
+    let blocks = value.get_mut("blocks")?.as_array_mut()?;
+    let antes = blocks.len();
+    blocks.retain(|block| block.get("kind").and_then(|kind| kind.as_str()) != Some("qr"));
+    if blocks.len() == antes {
+        return None;
+    }
+    Some(value.to_string())
+}
+
+/// O QR do entregador como IMAGEM para o MODO TEXTO: `ESC a 0` + bandas `GS v 0`, sem
+/// inicializar nem cortar (quem chama encaixa isto entre o texto e o corte da comanda). O
+/// desenho é o MESMO do bloco `qr` grande do modo gráfico (`render_layout`: módulo de 8 a 3
+/// pontos, zona de silêncio, centralizado na largura das colunas), e é ESPELHADO no servidor
+/// para o celular (`deliveryQrRasterBytes` em src/lib/android-app-escpos.ts, mesmo vetor de
+/// teste). Matriz torta ou que não cabe é `Err`, e quem chama imprime a comanda sem o QR.
+pub fn qr_raster_escpos(modules: &[String], width_cols: i32) -> Result<Vec<u8>, String> {
+    let layout = Layout { blocks: vec![Block::Qr { modules: modules.to_vec(), align: Align::Center, large: true }] };
+    let canvas = render_layout(&layout, width_cols, 9.0)?;
+    let (bytes_per_row, rows) = canvas.packed_rows();
+    let mut out: Vec<u8> = Vec::with_capacity(rows.len() * bytes_per_row + 16);
+    out.extend_from_slice(&[0x1B, 0x61, 0x00]); // ESC a 0 — o QR já vem centralizado na imagem
+    push_raster_bands(&mut out, bytes_per_row, &rows);
     Ok(out)
 }
 
@@ -810,5 +914,174 @@ mod tests {
         assert!(bytes.windows(4).any(|w| w == [0x1D, 0x76, 0x30, 0x00]));
         // UMA chamada = UM corte no fim: cada via do cupom sai com o seu.
         assert_eq!(&bytes[bytes.len() - 4..], &[0x1D, 0x56, 0x42, 0x00]);
+    }
+
+    // ------------------------------------------------------- QR do entregador na comanda
+
+    /// FNV-1a de 32 bits: o MESMO cálculo está em `android-app-escpos.test.ts`, que confere o
+    /// desenhador do servidor (celular) contra os valores fixados aqui.
+    fn fnv1a(bytes: &[u8]) -> u32 {
+        let mut hash: u32 = 0x811c9dc5;
+        for b in bytes {
+            hash ^= *b as u32;
+            hash = hash.wrapping_mul(0x01000193);
+        }
+        hash
+    }
+
+    /// O vetor conhecido: matriz 21x21 com o desenho `(7r + 3c) % 5 == 0`.
+    fn matriz_do_vetor() -> Vec<String> {
+        matriz(21, |r, c| (7 * r + 3 * c) % 5 == 0)
+    }
+
+    const DOCUMENTO_COMANDA: &str = r#"{"kind":"text","text":"PEDIDO #0305","align":"center","strong":true,"big":true}"#;
+
+    fn comanda_com(qr: &str) -> String {
+        format!(r#"{{"blocks":[{DOCUMENTO_COMANDA},{{"kind":"rule"}},{qr}]}}"#)
+    }
+
+    #[test]
+    fn comanda_grafica_com_qr_bom_sai_com_o_qr() {
+        let qr = serde_json::json!({ "kind": "qr", "modules": matriz(25, |r, c| (r * c) % 3 == 0), "align": "center" }).to_string();
+        let json = comanda_com(&qr);
+        assert_eq!(build_escpos_graphic_qr_optional(&json, 32, 12.0).unwrap(), build_escpos_graphic(&json, 32, 12.0).unwrap());
+    }
+
+    #[test]
+    fn comanda_grafica_com_qr_ruim_sai_igual_sem_o_qr_e_nao_cai_no_texto() {
+        let sem_qr = format!(r#"{{"blocks":[{DOCUMENTO_COMANDA},{{"kind":"rule"}}]}}"#);
+        let esperado = build_escpos_graphic(&sem_qr, 48, 9.0).unwrap();
+        let ruins = [
+            serde_json::json!({ "kind": "qr", "modules": matriz(20, |_, _| true) }).to_string(),
+            serde_json::json!({ "kind": "qr", "modules": ["0101"] }).to_string(),
+            serde_json::json!({ "kind": "qr", "modules": matriz(177, |_, _| true) }).to_string(),
+            r#"{"kind":"qr"}"#.to_string(),
+            r#"{"kind":"qr","modules":"lixo"}"#.to_string(),
+        ];
+        for qr in ruins {
+            let json = comanda_com(&qr);
+            // O cupom fiscal continua recusando (QR é obrigatório lá) ...
+            assert!(build_escpos_graphic(&json, 48, 9.0).is_err(), "{qr}");
+            // ... e a comanda sai, igual, sem o QR.
+            assert_eq!(build_escpos_graphic_qr_optional(&json, 48, 9.0).unwrap(), esperado, "{qr}");
+        }
+    }
+
+    #[test]
+    fn comanda_grafica_sem_qr_continua_com_o_mesmo_erro_de_sempre() {
+        assert_eq!(
+            build_escpos_graphic_qr_optional(r#"{"blocks":[]}"#, 48, 9.0).unwrap_err(),
+            build_escpos_graphic(r#"{"blocks":[]}"#, 48, 9.0).unwrap_err()
+        );
+        assert!(build_escpos_graphic_qr_optional("nem json", 48, 9.0).is_err());
+        assert!(build_escpos_graphic_qr_optional(r#"{"blocks":[{"kind":"desconhecido"}]}"#, 48, 9.0).is_err());
+        // Só com o QR no documento também é erro: sem QR não sobra comanda.
+        let so_qr = serde_json::json!({ "blocks": [{ "kind": "qr", "modules": ["01"] }] }).to_string();
+        assert!(build_escpos_graphic_qr_optional(&so_qr, 48, 9.0).is_err());
+    }
+
+    #[test]
+    fn qr_do_modo_texto_e_imagem_centralizada_sem_inicializar_nem_cortar() {
+        for (cols, width) in [(32i32, 384usize), (48, 576)] {
+            let size = 25;
+            let bytes = qr_raster_escpos(&matriz(size, |_, _| true), cols).unwrap();
+            let dots = qr_module_dots_up_to(size, width - 2 * SIDE_MARGIN, QR_DELIVERY_MAX_MODULE_DOTS).unwrap();
+            // 8 pontos = 1 mm por módulo: o QR do entregador sai com 25 mm nos DOIS papéis.
+            assert_eq!(dots, 8, "QR do entregador sai com módulo de 8 pontos nos dois papéis");
+            let quiet = qr_quiet_dots(size, dots);
+            let altura = 2 * quiet + size * dots + 4;
+            assert_eq!(&bytes[0..3], &[0x1B, 0x61, 0x00]);
+            assert_eq!(&bytes[3..7], &[0x1D, 0x76, 0x30, 0x00]);
+            assert_eq!(bytes[7] as usize + ((bytes[8] as usize) << 8), width / 8);
+            // 268 linhas: duas bandas `GS v 0` (256 + 12), como qualquer imagem alta.
+            assert_eq!(altura, 268);
+            assert_eq!(bytes[9] as usize + ((bytes[10] as usize) << 8), RASTER_BAND_ROWS);
+            let segunda = 3 + 8 + RASTER_BAND_ROWS * (width / 8);
+            assert_eq!(&bytes[segunda..segunda + 4], &[0x1D, 0x76, 0x30, 0x00]);
+            assert_eq!(bytes[segunda + 6] as usize + ((bytes[segunda + 7] as usize) << 8), altura - RASTER_BAND_ROWS);
+            assert_eq!(bytes.len(), 3 + 2 * 8 + altura * (width / 8));
+            // Nada de ESC @ (apagaria o estado do texto) nem de corte (o corte é UM, no fim).
+            assert!(!bytes.windows(2).any(|w| w == [0x1B, 0x40]));
+            assert!(!bytes.windows(3).any(|w| w == [0x1D, 0x56, 0x42]));
+        }
+    }
+
+    #[test]
+    fn qr_do_modo_texto_torto_e_erro_para_quem_chama_engolir() {
+        assert!(qr_raster_escpos(&matriz(20, |_, _| true), 48).is_err());
+        assert!(qr_raster_escpos(&[], 48).is_err());
+        assert!(qr_raster_escpos(&matriz(177, |_, _| true), 32).is_err());
+    }
+
+    #[test]
+    fn qr_do_modo_texto_bate_com_o_vetor_conhecido_do_servidor() {
+        // Os MESMOS números estão em src/lib/android-app-escpos.test.ts (desenhador do celular).
+        let v32 = qr_raster_escpos(&matriz_do_vetor(), 32).unwrap();
+        let v48 = qr_raster_escpos(&matriz_do_vetor(), 48).unwrap();
+        assert_eq!((v32.len(), fnv1a(&v32)), (VETOR_32.0, VETOR_32.1), "32 colunas: {} {:#010x}", v32.len(), fnv1a(&v32));
+        assert_eq!((v48.len(), fnv1a(&v48)), (VETOR_48.0, VETOR_48.1), "48 colunas: {} {:#010x}", v48.len(), fnv1a(&v48));
+    }
+
+    const VETOR_32: (usize, u32) = (11339, 0x5d40_bc98);
+    const VETOR_48: (usize, u32) = (17003, 0x2c8d_75a0);
+
+    #[test]
+    fn qr_grande_da_comanda_tem_modulo_de_8_e_o_do_cupom_continua_ate_5() {
+        // O MESMO desenho no gráfico (bloco com `large`) e no texto (`qr_raster_escpos`).
+        for cols in [32i32, 48] {
+            let width = cols as usize * DOTS_PER_COLUMN;
+            let m = matriz(25, |_, _| true);
+            let grande = serde_json::json!({ "blocks": [{ "kind": "qr", "modules": m, "large": true }] }).to_string();
+            let cupom = serde_json::json!({ "blocks": [{ "kind": "qr", "modules": m }] }).to_string();
+            let (gx0, _, gx1, _) = caixa_da_tinta(&render(&grande, cols).unwrap()).unwrap();
+            let (cx0, _, cx1, _) = caixa_da_tinta(&render(&cupom, cols).unwrap()).unwrap();
+            assert_eq!(gx1 - gx0 + 1, 25 * 8, "{cols} colunas: comanda");
+            assert_eq!(cx1 - cx0 + 1, 25 * QR_MAX_MODULE_DOTS, "{cols} colunas: cupom");
+            // Centralizado e dentro da bobina, com a zona de silêncio.
+            assert_eq!(gx0, (width - 200) / 2);
+            assert!(200 + 2 * qr_quiet_dots(25, 8) <= width - 2 * SIDE_MARGIN);
+        }
+    }
+
+    /// Réplica do FECHO de `build_escpos` (main.rs): a regra do encaixe só depende de o texto
+    /// terminar com `ESCPOS_FEED_AND_CUT`. O fecho real de main.rs é conferido por
+    /// `android-app-escpos.test.ts` (lê o fonte) e por `desktop-print-config.test.ts`.
+    fn texto(content: &str) -> Vec<u8> {
+        let mut out = vec![0x1B, 0x40];
+        for line in content.lines() {
+            out.extend_from_slice(line.as_bytes());
+            out.push(b'\n');
+        }
+        out.extend_from_slice(&ESCPOS_FEED_AND_CUT);
+        out
+    }
+
+    #[test]
+    fn texto_sem_qr_ou_com_qr_que_falha_sai_byte_a_byte_como_sempre() {
+        for content in ["PEDIDO #0305\nTOTAL\n\n\n", "A", ""] {
+            assert_eq!(escpos_text_with_qr(content, None, 48, texto), texto(content));
+            assert_eq!(escpos_text_with_qr(content, Some(&matriz(20, |_, _| true)), 48, texto), texto(content));
+            assert_eq!(escpos_text_with_qr(content, Some(&[]), 32, texto), texto(content));
+        }
+        // Fecho desconhecido: sem o QR, nunca cortado no meio.
+        let estranho = |c: &str| c.as_bytes().to_vec();
+        assert_eq!(escpos_text_with_qr("A\n\n\n", Some(&matriz(25, |_, _| true)), 48, estranho), b"A\n\n\n".to_vec());
+    }
+
+    #[test]
+    fn texto_com_qr_o_qr_vem_logo_depois_da_ultima_linha_e_um_corte_no_fim() {
+        let m = matriz(25, |r, c| (r + c) % 2 == 0);
+        let qr = qr_raster_escpos(&m, 32).unwrap();
+        // O app soma três quebras de linha ao conteúdo (o avanço antes do corte): com o QR elas
+        // não viram três linhas em branco antes dele.
+        let bytes = escpos_text_with_qr("PEDIDO #0305\nTOTAL\n\n\n", Some(&m), 32, texto);
+        let mut esperado = vec![0x1B, 0x40];
+        esperado.extend_from_slice(b"PEDIDO #0305\nTOTAL\n");
+        esperado.extend_from_slice(&qr);
+        esperado.extend_from_slice(&ESCPOS_FEED_AND_CUT);
+        assert_eq!(bytes, esperado);
+        assert_eq!(bytes.windows(3).filter(|w| *w == [0x1D, 0x56, 0x42]).count(), 1);
+        // O mesmo conteúdo sem as quebras do fim dá os mesmos bytes (é o que o celular manda).
+        assert_eq!(escpos_text_with_qr("PEDIDO #0305\nTOTAL", Some(&m), 32, texto), bytes);
     }
 }

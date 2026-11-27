@@ -396,9 +396,11 @@ fn print_receipt_graphic_impl(
     let receipt_width_chars = width.unwrap_or(48);
     let font_pt: f64 = font_size.unwrap_or(9.0);
 
+    // QR DO ENTREGADOR: um bloco `qr` com defeito não derruba mais a comanda inteira para o
+    // modo texto — ela sai no gráfico, igual, sem o QR (`build_escpos_graphic_qr_optional`).
     #[cfg(target_os = "windows")]
     {
-        let graphic_err = match receipt_raster::build_escpos_graphic(&layout, receipt_width_chars, font_pt) {
+        let graphic_err = match receipt_raster::build_escpos_graphic_qr_optional(&layout, receipt_width_chars, font_pt) {
             Ok(bytes) => match win_print::send_raw(&printer, &bytes) {
                 Ok(()) => return Ok(()),
                 Err(e) => e,
@@ -414,8 +416,72 @@ fn print_receipt_graphic_impl(
     {
         // No desenvolvimento (macOS/Linux) não há spooler RAW: valida o layout e cai no PDF
         // de texto, como o modo de sempre.
-        receipt_raster::build_escpos_graphic(&layout, receipt_width_chars, font_pt)?;
+        receipt_raster::build_escpos_graphic_qr_optional(&layout, receipt_width_chars, font_pt)?;
         print_receipt_impl(Some(printer), fallback_content, Some(receipt_width_chars), Some(font_pt))
+    }
+}
+
+/// Os bytes da comanda do MODO TEXTO com o QR do ENTREGADOR entre o texto e o corte: UMA
+/// comanda, UM corte; sem QR é exatamente `build_escpos`. A regra (o encaixe, a falha do QR
+/// ENGOLIDA, as quebras de linha do fim) mora em `receipt_raster::escpos_text_with_qr`, onde o
+/// `cargo test` de `raster-tests` a executa; aqui só se entrega o montador do texto.
+fn build_escpos_with_qr(content: &str, font_pt: f64, qr: Option<&[String]>, width_cols: i32) -> Vec<u8> {
+    receipt_raster::escpos_text_with_qr(content, qr, width_cols, |text| build_escpos(text, font_pt))
+}
+
+/// Imprime a comanda em MODO TEXTO com o QR do ENTREGADOR no fim (roteirização, fase 2).
+///
+/// É um comando NOVO de propósito: `print_receipt` só imprime texto e corta, e o app antigo
+/// continua chamando só ele. O front só chama este quando a comanda leva o QR; sem QR a
+/// chamada é a de sempre, byte a byte.
+///
+/// O PDF de reserva (impressora que não fala ESC/POS) sai SEM o QR: é só texto.
+#[tauri::command(async)]
+fn print_receipt_with_qr(
+    printer_name: Option<String>,
+    content: String,
+    width: Option<i32>,
+    font_size: Option<f64>,
+    qr: Option<Vec<String>>,
+) -> Result<(), String> {
+    let _guard = lock_printing();
+    print_receipt_with_qr_impl(printer_name, content, width, font_size, qr)
+}
+
+fn print_receipt_with_qr_impl(
+    printer_name: Option<String>,
+    content: String,
+    width: Option<i32>,
+    font_size: Option<f64>,
+    qr: Option<Vec<String>>,
+) -> Result<(), String> {
+    let printer = match printer_name {
+        Some(p) if !p.trim().is_empty() => p,
+        _ => return Err("Nenhuma impressora configurada".to_string()),
+    };
+    let receipt_width_chars = width.unwrap_or(32);
+    let font_pt: f64 = font_size.unwrap_or(9.0);
+
+    #[cfg(target_os = "windows")]
+    {
+        let raw_bytes = build_escpos_with_qr(&content, font_pt, qr.as_deref(), receipt_width_chars);
+        match win_print::send_raw(&printer, &raw_bytes) {
+            Ok(()) => return Ok(()),
+            Err(raw_err) => match print_via_pdf(&printer, &content, receipt_width_chars, font_pt) {
+                Ok(()) => return Ok(()),
+                Err(pdf_err) => {
+                    return Err(format!("Falha ao imprimir. RAW: {} | PDF: {}", raw_err, pdf_err));
+                }
+            },
+        }
+    }
+
+    // No desenvolvimento (macOS/Linux) não há spooler RAW: monta os bytes (o mesmo caminho) e
+    // imprime o PDF de texto, como o modo de sempre.
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = build_escpos_with_qr(&content, font_pt, qr.as_deref(), receipt_width_chars);
+        print_receipt_impl(Some(printer), content, Some(receipt_width_chars), Some(font_pt))
     }
 }
 
@@ -773,6 +839,7 @@ fn main() {
             get_printers,
             print_receipt,
             print_receipt_graphic,
+            print_receipt_with_qr,
             print_fiscal_receipt,
             renderer_alive,
             read_device_state,

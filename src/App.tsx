@@ -1,6 +1,8 @@
 import { useState, useEffect, useCallback, useRef } from 'react';
 import { createClient, RealtimeChannel, processLock } from '@supabase/supabase-js';
 import { buildTestOrder, type TestOrderProduct } from './test-order';
+import { deliveryQrText } from './delivery-qr';
+import { deliveryQrModules } from './delivery-qr-matrix';
 import {
   CLOCK_CHECK_INTERVAL_MS,
   describeClockSkew,
@@ -8,6 +10,28 @@ import {
   type ClockSkewNotice,
 } from './clock-skew';
 import { orderDisplayNumber } from './order-display';
+import {
+  COURIER_LIST_DEADLINE_MS,
+  COURIER_QUEUE_FULL_TEXT,
+  COURIER_QUEUED_TEXT,
+  COURIER_SEND_DEADLINE_MS,
+  COURIER_SEND_NO_CONNECTION_TEXT,
+  COURIER_SEND_TIMEOUT_TEXT,
+  COURIER_TEXTS,
+  enqueueCourierAsk,
+  nextCourierAsk,
+  previousStopsQuestion,
+  readCourierListReply,
+  readCourierStatusReply,
+  readRoutingSignal,
+  shouldAskCourier,
+  type CourierListReply,
+  type CourierOption,
+  type CourierQueueItem,
+  type CourierStatusReply,
+  type PendingStop,
+  type PreviousAnswer,
+} from './courier-dispatch';
 import {
   buildStationTicketLayout,
   normalizePrintStations,
@@ -73,7 +97,7 @@ import {
   type SavedCredentials,
 } from './credential-vault';
 import { onSessionUnlockedLate, sessionVaultStorage } from './session-vault';
-import { createLoopGate, shareInFlight, withDeadline } from './burst-guard';
+import { createLoopGate, DeadlineError, shareInFlight, withDeadline } from './burst-guard';
 import { getVersion } from '@tauri-apps/api/app';
 import { open as openExternal } from '@tauri-apps/api/shell';
 import { checkUpdate, installUpdate } from '@tauri-apps/api/updater';
@@ -115,7 +139,7 @@ const ALREADY_OPEN_NOTICE_MS = 12_000;
  */
 async function httpJson<T = any>(
   url: string,
-  options: { method?: 'GET' | 'POST'; headers?: Record<string, string>; body?: unknown; timeoutSeconds?: number } = {},
+  options: { method?: 'GET' | 'POST'; headers?: Record<string, string>; body?: unknown; timeoutSeconds?: number; nativeOnly?: boolean } = {},
 ): Promise<{ ok: boolean; status: number; data: T | null }> {
   const method = options.method || 'GET';
 
@@ -130,6 +154,9 @@ async function httpJson<T = any>(
       });
       return { ok: res.ok, status: res.status, data: (res.data ?? null) as T | null };
     } catch (err) {
+      // `nativeOnly` (o "saiu" com entregador): sem a reserva pelo webview. Um POST que já pode ter
+      // gravado não se repete por outro caminho; quem chamou decide o que dizer.
+      if (options.nativeOnly) throw err;
       console.warn('Requisição nativa falhou, tentando pelo webview:', err);
     }
   }
@@ -294,11 +321,23 @@ interface PrintConfig {
    */
   autoPrint: boolean;
   /**
+   * NÚMERO DO PEDIDO EM LETRA GRANDE (do tamanho do tipo do pedido), escolhido no painel.
+   * Só o `true` explícito liga; ausente = a comanda de sempre.
+   * ESPELHA `bigOrderNumber` de src/lib/desktop-print-config.ts.
+   */
+  bigOrderNumber: boolean;
+  /**
    * IMPRESSORAS POR SETOR cadastradas no painel (ver ./print-stations.ts). VAZIO = a comanda
    * de sempre, só na impressora do caixa: nenhuma linha nova de impressão roda.
    * ESPELHA `stations` de src/lib/desktop-print-config.ts.
    */
   stations: PrintStation[];
+  /**
+   * QR CODE DO ENTREGADOR no fim da comanda do caixa (roteirização). Chega pelo heartbeat JÁ
+   * cruzado com a roteirização (`deliveryQr && roteirização ligada`). Só o `true` explícito
+   * liga; ausente = a comanda de sempre. ESPELHA `deliveryQr` de src/lib/desktop-print-config.ts.
+   */
+  deliveryQr: boolean;
 }
 
 const DEFAULT_PRINT_CONFIG: PrintConfig = {
@@ -316,7 +355,9 @@ const DEFAULT_PRINT_CONFIG: PrintConfig = {
   showOrderNotes: true,
   footerText: 'OBRIGADO E BOM APETITE!',
   autoPrint: true,
+  bigOrderNumber: false,
   stations: [],
+  deliveryQr: false,
 };
 
 // Tamanho da fonte (em pt) enviado ao comando de impressão do Rust.
@@ -333,6 +374,12 @@ const PRINT_JOB_MAX_AGE_MS = 2 * 60_000;
 
 /** Varredura de segurança da fila, para quando o realtime não entregar o INSERT. */
 const PRINT_JOB_SWEEP_MS = 15_000;
+
+/**
+ * Job do painel que pede a COMANDA DE TESTE COM O QR DO ENTREGADOR ("Configurar impressão",
+ * antes de ligar a chave). ESPELHA DELIVERY_QR_TEST_JOB_KIND de src/lib/delivery-qr-test-print.ts.
+ */
+const DELIVERY_QR_TEST_JOB_KIND = 'delivery_qr_test';
 
 /**
  * Teto de vias por pedido. ESPELHA MAX_PRINT_COPIES de src/lib/desktop-print-config.ts: o
@@ -372,7 +419,11 @@ function normalizePrintConfig(value: any): PrintConfig {
     footerText: raw.footerText !== undefined ? String(raw.footerText) : DEFAULT_PRINT_CONFIG.footerText,
     // `!== false`: um `null` no jsonb não pode parar a comanda de ninguém.
     autoPrint: raw.autoPrint !== false,
+    // `=== true`: só a escolha explícita muda a comanda.
+    bigOrderNumber: raw.bigOrderNumber === true,
     stations: normalizePrintStations(raw.stations),
+    // `=== true`: só a escolha explícita (com o teste do QR confirmado no painel).
+    deliveryQr: raw.deliveryQr === true,
   };
 }
 
@@ -426,6 +477,32 @@ function savePanelStations(storeId: string, stations: PrintStation[]) {
     const key = `${PANEL_STATIONS_STORAGE_KEY}.${storeId}`;
     if (stations.length === 0) localStorage.removeItem(key);
     else localStorage.setItem(key, JSON.stringify(stations));
+  } catch {
+    /* sem disco vale a resposta do heartbeat, que chega a cada 30s */
+  }
+}
+
+/**
+ * QR DO ENTREGADOR guardado em DISCO, pelo mesmo motivo das duas chaves acima: ao abrir o app
+ * com pedidos na fila, as comandas pendentes sairiam ANTES de o heartbeat responder, sem o QR.
+ * Só o 'on' gravado liga; disco ilegível ou chave nunca vista = SEM QR, a comanda de sempre. O
+ * heartbeat seguinte (30 s) corrige nos dois sentidos (inclusive a roteirização desligada).
+ */
+const PANEL_DELIVERY_QR_STORAGE_KEY = 'kyberfood.desktop.deliveryQr';
+
+function loadPanelDeliveryQr(storeId: string): boolean {
+  try {
+    return localStorage.getItem(`${PANEL_DELIVERY_QR_STORAGE_KEY}.${storeId}`) === 'on';
+  } catch {
+    return false;
+  }
+}
+
+function savePanelDeliveryQr(storeId: string, enabled: boolean) {
+  try {
+    const key = `${PANEL_DELIVERY_QR_STORAGE_KEY}.${storeId}`;
+    if (enabled) localStorage.setItem(key, 'on');
+    else localStorage.removeItem(key);
   } catch {
     /* sem disco vale a resposta do heartbeat, que chega a cada 30s */
   }
@@ -1614,6 +1691,9 @@ function App() {
    * (pedido não encontrado), e aí o chamador cai no texto que veio no job.
    */
   const reprintReceiptRef = useRef<((orderId: string) => Promise<boolean | null>) | null>(null);
+  const deliveryQrTestPrintRef = useRef<
+    ((printerName: string, options?: { deliveryQr?: boolean }) => Promise<{ ok: boolean; message: string }>) | null
+  >(null);
   const [showSettings, setShowSettings] = useState(false);
   const [selectedOrder, setSelectedOrder] = useState<Order | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -1657,6 +1737,18 @@ function App() {
   // Aviso ao mudar status (falha de rede, conflito de concorrência, Saipos) —
   // sem isto o botão "parecia" não funcionar quando a chamada falhava.
   const [actionError, setActionError] = useState<string | null>(null);
+  // "Com quem saiu?": a janela aberta quando o "Saiu para Entrega" de um pedido de entrega pergunta o entregador.
+  const [courierAsk, setCourierAsk] = useState<CourierAsk | null>(null);
+  // Trava POR PEDIDO: o GET da lista e a janela aberta de cada pedido (o POST solta antes de sair).
+  const courierPendingRef = useRef<Set<string>>(new Set());
+  // Fila dos pedidos que já buscaram a lista e esperam a vez da janela (ordem de chegada).
+  const courierQueueRef = useRef<CourierQueueItem[]>([]);
+  // Pedidos com a lista sendo buscada agora (o botão daquele pedido mostra "Buscando entregadores...").
+  const [courierFetchingIds, setCourierFetchingIds] = useState<ReadonlySet<string>>(() => new Set());
+  // O pedido da janela "Com quem saiu?" aberta (uma por vez; null = nenhuma).
+  const courierWindowOrderRef = useRef<string | null>(null);
+  // Sinal do heartbeat: 'on' só com a roteirização da loja ligada; null = o "saiu" de hoje.
+  const routingSignalRef = useRef<'on' | null>(null);
   // Última atividade (pedido recebido/impresso) — mostrada no painel de status
   // para a equipe ter certeza de que o app está recebendo e imprimindo.
   const [lastOrderInfo, setLastOrderInfo] = useState<{ number: string; at: number; printed: boolean } | null>(null);
@@ -1861,6 +1953,8 @@ function App() {
           ai_gate?: { ai_serving?: boolean; mode?: string };
           // A nota ligada na loja (servidor): só o `true` liga a fila do cupom fiscal.
           fiscalPrintEnabled?: boolean;
+          // 'on' = a roteirização da loja está ligada ("Com quem saiu?"). Ausente = o "saiu" de hoje.
+          routing?: string;
         }>(
           `${apiUrl}/api/desktop/heartbeat?storeId=${store.id}`,
           {
@@ -1887,14 +1981,18 @@ function App() {
           setPanelAutoPrint(config.autoPrint);
           savePanelAutoPrint(store.id, config.autoPrint);
           savePanelStations(store.id, config.stations);
+          savePanelDeliveryQr(store.id, config.deliveryQr === true);
         }
         setAiServing(data?.ai_gate?.ai_serving !== false);
         setAiGateMode(typeof data?.ai_gate?.mode === 'string' ? data.ai_gate.mode : null);
         fiscalPrintEnabledRef.current = data?.fiscalPrintEnabled === true;
         setFiscalPrintEnabled(fiscalPrintEnabledRef.current);
+        routingSignalRef.current = readRoutingSignal(data);
         setHeartbeatFailing(false);
       } catch (err) {
         console.warn('Falha no heartbeat do desktop:', err);
+        // Sem batida confirmada não há sinal: o "saiu" segue o de hoje até a próxima resposta.
+        routingSignalRef.current = null;
         if (cancelled) return;
         // Backoff curto (5s, 10s, 20s) DENTRO do ciclo de 30s: um soluço de rede não pode
         // derrubar a IA por engano. Esgotadas as tentativas, só acende o aviso na tela — o
@@ -2167,6 +2265,12 @@ function App() {
       printConfigRef.current = { ...printConfigRef.current, stations: stationsSaved };
       setPrintConfig((prev) => ({ ...prev, stations: stationsSaved }));
     }
+    // QR DO ENTREGADOR desta loja, também ANTES da primeira busca (ver loadPanelDeliveryQr).
+    const deliveryQrSaved = loadPanelDeliveryQr(store.id);
+    if (printConfigRef.current.deliveryQr !== deliveryQrSaved) {
+      printConfigRef.current = { ...printConfigRef.current, deliveryQr: deliveryQrSaved };
+      setPrintConfig((prev) => ({ ...prev, deliveryQr: deliveryQrSaved }));
+    }
     // O contador de vias só recomeça quando a LOJA muda. Rodar este efeito de novo para a
     // mesma loja (sessão renovada, relogin) não pode esquecer que a 1ª via já saiu: a
     // retentativa da 2ª mandaria a comanda inteira de novo para a cozinha.
@@ -2353,7 +2457,7 @@ function App() {
         .update({ status: 'printing', claimed_at: new Date().toISOString(), device_id: getDeviceId() })
         .eq('id', jobId)
         .eq('status', 'pending')
-        .select('id, content, paper_width, font_size_pt, order_id');
+        .select('id, content, paper_width, font_size_pt, order_id, kind');
       if (error) throw error;
       claimed = Array.isArray(data) ? data[0] : data;
     } catch (err) {
@@ -2367,6 +2471,25 @@ function App() {
     if (!printerName) {
       setPrintError('Nenhuma impressora configurada — abra Configurações');
       await finishPrintJob(jobId, 'failed', 'Nenhuma impressora configurada');
+      return;
+    }
+
+    // TESTE DO QR DO ENTREGADOR, pedido pelo painel ANTES de a chave estar ligada ("em
+    // teste"): a comanda de teste de sempre, pelo MESMO printOrder, com o QR. O app antigo não
+    // lê `kind` e imprime o texto do job (sem QR) — e o lojista responde "não saiu o QR".
+    if (claimed.kind === DELIVERY_QR_TEST_JOB_KIND && deliveryQrTestPrintRef.current) {
+      let teste: { ok: boolean; message: string } | null = null;
+      try {
+        teste = await deliveryQrTestPrintRef.current(printerName, { deliveryQr: true });
+      } catch (err) {
+        console.warn('Falha no teste do QR do entregador:', err);
+      }
+      if (teste?.ok) {
+        setPrintError(null);
+        await finishPrintJob(jobId, 'printed', null);
+      } else {
+        await finishPrintJob(jobId, 'failed', (teste?.message || `Falha ao imprimir na impressora "${printerName}"`).slice(0, 300));
+      }
       return;
     }
 
@@ -2689,7 +2812,7 @@ function App() {
    */
   const printOrder = async (
     order: Order,
-    options?: { copies?: number; silent?: boolean; printerName?: string },
+    options?: { copies?: number; silent?: boolean; printerName?: string; deliveryQr?: boolean },
   ): Promise<boolean> => {
     // Sem impressora configurada não há para onde imprimir: o app vive na
     // bandeja, então o diálogo do window.open(...).print() nunca seria visto.
@@ -2726,7 +2849,9 @@ function App() {
 
     try {
       // Generate plain text receipt for thermal printer (respeita a config do lojista)
-      const cfg = printConfigRef.current;
+      // `deliveryQr: true` = o TESTE do QR pedido pelo painel ANTES de a chave estar ligada
+      // ("em teste"): só esta impressão sai com o QR; a configuração da loja não muda.
+      const cfg = options?.deliveryQr === true ? { ...printConfigRef.current, deliveryQr: true } : printConfigRef.current;
       const receiptText = encodeReceiptText(buildReceiptDoc(order, store!, cfg)) + '\n\n\n';
       // MODO GRÁFICO: o mesmo documento vai como blocos (JSON) e o Rust o desenha como
       // imagem com a fonte embutida. O texto de sempre viaja junto como fallback — se o
@@ -2734,6 +2859,9 @@ function App() {
       const receiptLayout = cfg.fontStyle === 'graphic'
         ? encodeReceiptLayout(buildReceiptLayout(order, store!, cfg))
         : null;
+      // QR DO ENTREGADOR NO MODO TEXTO: a matriz vai ao comando NOVO (texto + QR + UM corte).
+      // Sem QR (toda loja sem a chave) a chamada é a de sempre, `print_receipt`, byte a byte.
+      const receiptQr = receiptLayout ? null : receiptDeliveryQrModules(order, cfg);
 
       // UMA CHAMADA POR VIA: o build_escpos do Rust corta o papel no fim de cada impressão, e
       // o texto repetido numa chamada só sairia como uma tira única para alguém rasgar no meio.
@@ -2747,6 +2875,14 @@ function App() {
               fallbackContent: receiptText,
               width: cfg.paperWidth,
               fontSize: FONT_SIZE_PT[cfg.fontSize],
+            });
+          } else if (receiptQr) {
+            await invoke('print_receipt_with_qr', {
+              printerName,
+              content: receiptText,
+              width: cfg.paperWidth,
+              fontSize: FONT_SIZE_PT[cfg.fontSize],
+              qr: receiptQr,
             });
           } else {
             await invoke('print_receipt', {
@@ -2805,7 +2941,9 @@ function App() {
         && appVisivel
         && (reimpressao || !browserFallbackOrderIds.has(order.id));
       if (podeAbrirJanela && !reimpressao) browserFallbackOrderIds.add(order.id);
-      const receiptHtml = podeAbrirJanela ? generateReceiptHtml(order, store!) : null;
+      // O HTML de fallback sai SEM o QR (é texto); com a chave do QR o número sai grande, como
+      // na comanda de papel.
+      const receiptHtml = podeAbrirJanela ? generateReceiptHtml(order, store!, printConfigRef.current.bigOrderNumber === true || receiptHasDeliveryQr(order, printConfigRef.current)) : null;
       const printWindow = receiptHtml ? window.open('', '_blank', 'width=400,height=600') : null;
       if (printWindow && receiptHtml) {
         printWindow.document.write(receiptHtml);
@@ -3122,7 +3260,12 @@ function App() {
    * Devolve a mensagem a mostrar na tela: `ok` diz o que saiu no papel (é assim que ele sabe
    * o que procurar), o erro diz o que conferir.
    */
-  const printTestReceipt = async (printerName: string): Promise<{ ok: boolean; message: string }> => {
+  // `deliveryQr`: o TESTE DO QR DO ENTREGADOR pedido pelo painel (job `delivery_qr_test`). O
+  // pedido de teste já é de ENTREGA, então a mesma comanda sai com o QR (código TESTE).
+  const printTestReceipt = async (
+    printerName: string,
+    options?: { deliveryQr?: boolean },
+  ): Promise<{ ok: boolean; message: string }> => {
     if (!store) return { ok: false, message: 'Nenhuma loja carregada — faça login novamente.' };
     if (!printerName) {
       return { ok: false, message: 'Escolha uma impressora na lista acima antes de testar.' };
@@ -3150,7 +3293,9 @@ function App() {
     const testOrder = buildTestOrder(products, new Date());
     // UMA VIA e SILENCIOSO: quem aperta o botão quer uma folha na mão, e o resultado é escrito
     // aqui na tela — o banner global e a notificação do sistema são da comanda de VERDADE.
-    const ok = await printOrder(testOrder as unknown as Order, { copies: 1, silent: true, printerName });
+    const ok = await printOrder(testOrder as unknown as Order, options?.deliveryQr === true
+      ? { copies: 1, silent: true, printerName, deliveryQr: true }
+      : { copies: 1, silent: true, printerName });
     if (!ok) {
       return {
         ok: false,
@@ -3213,6 +3358,7 @@ function App() {
   useEffect(() => { printOrderRef.current = printOrder; });
   useEffect(() => { markReceiptPrintedRef.current = markReceiptPrinted; });
   useEffect(() => { reprintReceiptRef.current = reprintReceipt; });
+  useEffect(() => { deliveryQrTestPrintRef.current = printTestReceipt; });
 
   // Aplica a mudança de status localmente (otimista), movendo o pedido entre as
   // listas na hora. O realtime confirma/reconcilia em seguida. Lê o estado atual
@@ -3245,7 +3391,7 @@ function App() {
   // Update order status — mantém desktop, painel web e Saipos em sintonia.
   // A rota compartilhada (/api/orders/[id]/status) grava no banco, notifica o
   // cliente e sincroniza com a Saipos; o realtime propaga para as demais telas.
-  const updateOrderStatus = async (orderId: string, status: string) => {
+  const sendPlainStatus = async (orderId: string, status: string) => {
     // Reflete a mudança imediatamente para a equipe (o realtime confirma depois).
     applyStatusLocally(orderId, status);
     setActionError(null);
@@ -3283,6 +3429,200 @@ function App() {
       syncFromServer(store!.id);
     }
   };
+
+  // "COM QUEM SAIU?": o "Saiu para Entrega" de um pedido de ENTREGA pergunta o entregador SÓ quando o
+  // heartbeat mandou `routing: 'on'`. Sem o sinal, `updateOrderStatus` chama `sendPlainStatus` direto.
+  const orderOnScreen = (orderId: string): Order | null =>
+    (selectedOrder?.id === orderId ? selectedOrder : null) ??
+    newOrdersRef.current.find((o) => o.id === orderId) ??
+    inProgressOrdersRef.current.find((o) => o.id === orderId) ??
+    null;
+
+  // Lista de entregadores: cliente NATIVO com prazo curto. Estourou ou falhou = o "saiu" de hoje.
+  const readCourierList = async (storeId: string): Promise<CourierListReply> => {
+    const listing = (async () =>
+      httpJson<unknown>(`${apiUrl}/api/desktop/couriers?storeId=${storeId}`, {
+        headers: await getAuthHeaders(),
+        timeoutSeconds: COURIER_LIST_DEADLINE_MS / 1000,
+      }))();
+    try {
+      const res = await withDeadline(listing, COURIER_LIST_DEADLINE_MS, 'lista de entregadores');
+      return readCourierListReply(res.status, res.data);
+    } catch {
+      return { kind: 'send' };
+    }
+  };
+
+  // O "saiu" COM entregador. Só cliente NATIVO e SEM a reserva pelo webview (`nativeOnly`): um POST que
+  // pode já ter gravado não é repetido por outro caminho. Prazo próprio: passou disso = `DeadlineError`.
+  const postCourierChoice = (orderId: string, courier: CourierOption, answer: PreviousAnswer | null) =>
+    withDeadline(
+      (async () =>
+        httpJson<any>(`${apiUrl}/api/orders/${orderId}/status`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', ...(await getAuthHeaders()) },
+          body: { status: 'delivering', courierId: courier.id, ...(answer ?? {}) },
+          // Um pouco acima do prazo da janela: quem estoura primeiro é o prazo, com a frase certa.
+          timeoutSeconds: COURIER_SEND_DEADLINE_MS / 1000 + 5,
+          nativeOnly: true,
+        }))(),
+      COURIER_SEND_DEADLINE_MS,
+      'envio com entregador',
+    );
+
+  // Avisos da janela e da fila ACUMULAM na faixa: a mensagem de um pedido não some quando a janela do
+  // seguinte abre (a janela cobre a tela). Quem apaga é o "×" da faixa, ou um "Saiu" novo com a fila vazia.
+  const addActionMessage = (text: string) =>
+    setActionError((prev) => (prev && prev.includes(text) ? prev : prev ? `${prev} ${text}` : text));
+
+  // Resposta que não é "as anteriores": sucesso relê (com os avisos); 502 e recusa mostram o texto que o
+  // servidor montou (a frase e os avisos, como o painel web) e relê o estado real.
+  const applyCourierStatusReply = (reply: Exclude<CourierStatusReply, { kind: 'decide' }>) => {
+    if (reply.kind === 'ok') {
+      if (reply.warnings.length > 0) addActionMessage(reply.warnings.join(' '));
+      syncFromServer(store!.id);
+      return;
+    }
+    addActionMessage(reply.text);
+    syncFromServer(store!.id);
+  };
+
+  // Fecha a janela e solta o pedido. A janela do próximo da fila abre logo depois (`advanceCourierQueue`).
+  const closeCourierWindow = (orderId: string) => {
+    courierPendingRef.current.delete(orderId);
+    if (courierWindowOrderRef.current === orderId) courierWindowOrderRef.current = null;
+    setCourierAsk(null);
+    advanceCourierQueue();
+  };
+
+  // Abre a janela de um pedido (o da fila, ou o pedido novo quando não há fila).
+  const openCourierWindow = (item: CourierQueueItem) => {
+    courierWindowOrderRef.current = item.orderId;
+    setCourierAsk({
+      orderId: item.orderId,
+      orderNumber: item.orderNumber,
+      phase: 'choose',
+      sending: false,
+      couriers: item.couriers,
+      courier: null,
+      pending: [],
+      changed: false,
+    });
+  };
+
+  // Abre a janela do PRÓXIMO da fila que ainda aceita "Saiu". Quem já mudou de status sai sem aviso.
+  const advanceCourierQueue = () => {
+    const { next, queue, discarded } = nextCourierAsk(courierQueueRef.current, (id) => {
+      const order = orderOnScreen(id);
+      return order !== null && store !== null && shouldAskCourier(order, { pickup: isPickupOrder(order), dineIn: orderTableName(order) !== '' });
+    });
+    courierQueueRef.current = queue;
+    for (const id of discarded) courierPendingRef.current.delete(id);
+    if (next) openCourierWindow(next);
+  };
+
+  // Envia a escolha da janela. A trava do pedido SOLTA antes do POST; a janela segue aberta até a resposta.
+  const sendCourierRequest = async (ask: CourierAsk, courier: CourierOption, answer: PreviousAnswer | null) => {
+    courierPendingRef.current.delete(ask.orderId);
+    setCourierAsk({ ...ask, sending: true, courier });
+    // O status local só muda DEPOIS da escolha, nunca ao clicar.
+    applyStatusLocally(ask.orderId, 'delivering');
+    let reply: CourierStatusReply;
+    try {
+      const response = await postCourierChoice(ask.orderId, courier, answer);
+      reply = readCourierStatusReply(response.status, response.data);
+    } catch (err) {
+      // Estourou o prazo ou não chegou ao servidor: a janela FECHA, a lista é relida, e NADA é reenviado.
+      console.error('Error updating order:', err);
+      closeCourierWindow(ask.orderId);
+      addActionMessage(err instanceof DeadlineError ? COURIER_SEND_TIMEOUT_TEXT : COURIER_SEND_NO_CONNECTION_TEXT);
+      syncFromServer(store!.id);
+      return;
+    }
+    if (reply.kind === 'decide') {
+      // "As anteriores foram entregues?": a janela segue aberta, com a lista que o servidor mandou.
+      setCourierAsk({ ...ask, sending: false, phase: 'decide', courier, pending: reply.pending, changed: reply.changed });
+      return;
+    }
+    closeCourierWindow(ask.orderId);
+    applyCourierStatusReply(reply);
+  };
+
+  // "Saiu para Entrega" de um pedido de entrega, com o sinal ligado. Trava POR PEDIDO (o GET, a fila e a
+  // janela). Se outra janela está aberta, o pedido ENTRA NA FILA com a lista que buscou e abre quando a
+  // atual fechar. Nada some atrás da janela: o aviso fica na faixa até o "×".
+  const startDelivering = async (orderId: string) => {
+    if (courierPendingRef.current.has(orderId)) {
+      // Já buscando ou já esperando a vez: o toque repetido não manda outra pergunta, e não é silencioso.
+      if (courierQueueRef.current.some((q) => q.orderId === orderId)) addActionMessage(COURIER_QUEUED_TEXT);
+      return;
+    }
+    // Um "Saiu" novo, sem janela nem fila: a faixa de aviso começa limpa.
+    if (!courierWindowOrderRef.current && courierQueueRef.current.length === 0) setActionError(null);
+    courierPendingRef.current.add(orderId);
+    setCourierFetchingIds((prev) => new Set(prev).add(orderId));
+    let segue = false;
+    try {
+      const order = orderOnScreen(orderId);
+      const pergunta =
+        order !== null && store !== null && shouldAskCourier(order, { pickup: isPickupOrder(order), dineIn: orderTableName(order) !== '' });
+      const list: CourierListReply = pergunta && store ? await readCourierList(store.id) : { kind: 'send' };
+      if (order && list.kind === 'ask') {
+        const item: CourierQueueItem = { orderId, orderNumber: orderDisplayNumber(order), couriers: list.couriers };
+        if (courierWindowOrderRef.current || courierQueueRef.current.length > 0) {
+          // Outra janela aberta (ou fila andando): o pedido espera a vez, com a lista que acabou de buscar.
+          const { queue, result } = enqueueCourierAsk(courierQueueRef.current, item);
+          courierQueueRef.current = queue;
+          if (result === 'full') {
+            addActionMessage(COURIER_QUEUE_FULL_TEXT);
+            return;
+          }
+          if (result === 'already') {
+            addActionMessage(COURIER_QUEUED_TEXT);
+            segue = true;
+            return;
+          }
+          segue = true;
+          if (!courierWindowOrderRef.current) advanceCourierQueue();
+          return;
+        }
+        segue = true;
+        openCourierWindow(item);
+        return;
+      }
+      // Sem pergunta: solta a trava ANTES do "saiu" de hoje.
+      courierPendingRef.current.delete(orderId);
+      await sendPlainStatus(orderId, 'delivering');
+    } finally {
+      setCourierFetchingIds((prev) => {
+        const next = new Set(prev);
+        next.delete(orderId);
+        return next;
+      });
+      if (!segue) courierPendingRef.current.delete(orderId);
+    }
+  };
+
+  // Escolheu alguém, ou "Sem entregador (decido depois)": esta última é o "saiu" de hoje, sem o campo.
+  const chooseCourier = async (ask: CourierAsk, courier: CourierOption | null) => {
+    if (!courier) {
+      closeCourierWindow(ask.orderId);
+      await sendPlainStatus(ask.orderId, 'delivering');
+      return;
+    }
+    await sendCourierRequest(ask, courier, null);
+  };
+
+  // Cancelar não muda o status. Na pergunta "as anteriores", a tela já mostrou o saiu: relê o servidor.
+  const cancelCourierAsk = (ask: CourierAsk) => {
+    closeCourierWindow(ask.orderId);
+    if (ask.phase === 'decide' && store) syncFromServer(store.id);
+  };
+
+  // Sem o sinal `routing: 'on'` do heartbeat, o "Saiu" é o de hoje: a mesma sequência de `1a6c2f2`,
+  // sem nenhum `await` antes de `sendPlainStatus`.
+  const updateOrderStatus = (orderId: string, status: string) =>
+    status === 'delivering' && routingSignalRef.current === 'on' ? startDelivering(orderId) : sendPlainStatus(orderId, status);
 
   // Busca a loja "principal" do usuário — usuários com 2+ lojas quebravam o
   // .single(); pega a loja mais antiga sem errar quando há várias.
@@ -3935,6 +4275,7 @@ function App() {
               order={selectedOrder} 
               onPrint={() => printOrder(selectedOrder, { copies: 1 })}
               onUpdateStatus={(status) => updateOrderStatus(selectedOrder.id, status)}
+              courierFetching={courierFetchingIds.has(selectedOrder.id)}
             />
           ) : (
             <div className="flex items-center justify-center h-full text-gray-500">
@@ -4015,6 +4356,18 @@ function App() {
         />
       )}
 
+      {/* "Com quem saiu?" — o "Saiu para Entrega" de um pedido de entrega, com a roteirização ligada no servidor. */}
+      {courierAsk && (
+        <CourierAskDialog
+          ask={courierAsk}
+          onChoose={(courier) => void chooseCourier(courierAsk, courier)}
+          onAnswer={(answer) => {
+            if (courierAsk.courier) void sendCourierRequest(courierAsk, courierAsk.courier, answer);
+          }}
+          onCancel={() => cancelCourierAsk(courierAsk)}
+        />
+      )}
+
       {/* Confirmação da saída — POR CIMA do modal de configurações, que também tem o botão. */}
       {confirmLogout && (
         <LogoutConfirmModal
@@ -4049,6 +4402,94 @@ function App() {
  * O botão em destaque é o SEGURO ("Continuar conectado"): quem chegou aqui por engano sai
  * pelo caminho de menor resistência.
  */
+/** A janela "Com quem saiu?" aberta: o pedido, os entregadores e, na pergunta "as anteriores", as paradas. */
+interface CourierAsk {
+  orderId: string;
+  orderNumber: string;
+  phase: 'choose' | 'decide';
+  sending: boolean;
+  couriers: CourierOption[];
+  courier: CourierOption | null;
+  pending: PendingStop[];
+  changed: boolean;
+}
+
+function CourierAskDialog({
+  ask,
+  onChoose,
+  onAnswer,
+  onCancel,
+}: {
+  ask: CourierAsk;
+  onChoose: (courier: CourierOption | null) => void;
+  onAnswer: (answer: PreviousAnswer) => void;
+  onCancel: () => void;
+}) {
+  const busy = ask.sending;
+  return (
+    <div className="fixed inset-0 bg-black/70 flex items-center justify-center z-[60] p-4">
+      <div role="dialog" aria-modal="true" aria-label={COURIER_TEXTS.title} className="bg-gray-800 rounded-xl p-6 max-w-md w-full space-y-4 max-h-[90vh] overflow-y-auto">
+        <div>
+          <h2 className="text-xl font-bold">{COURIER_TEXTS.title}</h2>
+          <p className="text-gray-400 text-sm">Pedido #{ask.orderNumber}</p>
+        </div>
+
+        {ask.phase === 'decide' ? (
+          <div className="space-y-3">
+            <p className="text-amber-100">{previousStopsQuestion(ask.courier?.name ?? '', ask.pending, ask.changed)}</p>
+            {ask.pending.length > 0 && (
+              <button
+                disabled={busy}
+                onClick={() => onAnswer({ decision: 'delivered', stopIds: ask.pending.map((p) => p.stopId) })}
+                className="w-full bg-green-600 hover:bg-green-700 disabled:opacity-50 py-4 rounded-lg text-lg font-semibold"
+              >
+                {COURIER_TEXTS.deliveredAll}
+              </button>
+            )}
+            <button
+              disabled={busy}
+              onClick={() => onAnswer({ decision: 'join' })}
+              className="w-full bg-gray-700 hover:bg-gray-600 disabled:opacity-50 py-4 rounded-lg text-lg"
+            >
+              {COURIER_TEXTS.join}
+            </button>
+          </div>
+        ) : (
+          <div className="space-y-2">
+            {ask.couriers.length === 0 ? (
+              <p className="text-amber-300 text-sm">{COURIER_TEXTS.empty}</p>
+            ) : (
+              ask.couriers.map((c) => (
+                <button
+                  key={c.id}
+                  disabled={busy}
+                  onClick={() => onChoose(c)}
+                  className="w-full bg-blue-700 hover:bg-blue-800 disabled:opacity-50 py-4 px-4 rounded-lg flex items-center justify-between text-left"
+                >
+                  <span className="text-lg font-semibold">{c.name}</span>
+                  {c.onStreet && <span className="text-sm text-amber-200">na rua</span>}
+                </button>
+              ))
+            )}
+            <button
+              disabled={busy}
+              onClick={() => onChoose(null)}
+              className="w-full bg-gray-700 hover:bg-gray-600 disabled:opacity-50 py-3 rounded-lg"
+            >
+              {COURIER_TEXTS.noCourier}
+            </button>
+          </div>
+        )}
+
+        {busy && <p className="text-sm text-gray-400">Enviando...</p>}
+        <button disabled={busy} onClick={onCancel} className="w-full text-gray-400 hover:text-gray-200 disabled:opacity-50 py-2 text-sm">
+          {COURIER_TEXTS.cancel}
+        </button>
+      </div>
+    </div>
+  );
+}
+
 function LogoutConfirmModal({
   storeName,
   aiWillStop,
@@ -4226,14 +4667,17 @@ function LoginScreen({
 
 // Order Card Component
 // Order Details Component
-function OrderDetails({ 
-  order, 
+function OrderDetails({
+  order,
   onPrint,
-  onUpdateStatus 
-}: { 
-  order: Order; 
+  onUpdateStatus,
+  courierFetching = false,
+}: {
+  order: Order;
   onPrint: () => void;
   onUpdateStatus: (status: string) => void;
+  // A lista de entregadores deste pedido está sendo buscada: o botão "Saiu para Entrega" espera.
+  courierFetching?: boolean;
 }) {
   return (
     <div className="p-6">
@@ -4424,9 +4868,10 @@ function OrderDetails({
         {order.status === 'preparing' && (
           <button
             onClick={() => onUpdateStatus('delivering')}
-            className="flex-1 bg-purple-600 hover:bg-purple-700 py-3 rounded-lg"
+            disabled={courierFetching}
+            className="flex-1 bg-purple-600 hover:bg-purple-700 disabled:opacity-60 disabled:cursor-wait py-3 rounded-lg"
           >
-            Saiu para Entrega
+            {courierFetching ? 'Buscando entregadores...' : 'Saiu para Entrega'}
           </button>
         )}
         
@@ -5009,7 +5454,11 @@ type ReceiptBlock =
   | { kind: 'text'; text: string; align?: 'left' | 'center' | 'right'; strong?: boolean; big?: boolean; huge?: boolean; indent?: number }
   | { kind: 'row'; left: string; right: string; strong?: boolean; indent?: number }
   | { kind: 'rule'; double?: boolean }
-  | { kind: 'space' };
+  | { kind: 'space' }
+  // QR do entregador (só no FIM da comanda do caixa): a MATRIZ pronta, como o Block::Qr do Rust.
+  // No modo TEXTO não vira linha: sai como imagem pelo comando `print_receipt_with_qr`.
+  // `large` = módulo de até 8 pontos (25 mm), o tamanho do QR do entregador.
+  | { kind: 'qr'; modules: string[]; align?: 'left' | 'center' | 'right'; large?: boolean };
 
 const INDENT_TEXT = '  ';
 
@@ -5032,6 +5481,9 @@ function layoutToLines(blocks: ReceiptBlock[], width: number): ReceiptLine[] {
         lines.push({ text: rule(block.double ? '=' : '-') });
         break;
       case 'space':
+        break;
+      // O QR não é texto: quem o desenha é o Rust.
+      case 'qr':
         break;
       case 'text': {
         if (block.huge) {
@@ -5089,7 +5541,33 @@ function layoutToLines(blocks: ReceiptBlock[], width: number): ReceiptLine[] {
 // Disk Pizzaiolo (04/09/2026) — cai a descrição do tamanho ("35cm, 8 fatias"), cai o
 // preço repetido no sabor, produto e sabor em MAIÚSCULAS, dinheiro com vírgula, telefone
 // formatado. Pagamento, troco, desconto e entrega ficaram como estavam.
+// A comanda deste pedido leva o QR do entregador? Só com a chave ligada E pedido de ENTREGA (o
+// tipo é o do marcador do topo: retirada, mesa e salão não levam). ESPELHA receiptHasDeliveryQr
+// de src/lib/desktop-print-config.ts.
+function receiptHasDeliveryQr(order: Pick<Order, 'delivery_address' | 'notes' | 'metadata'>, config: Pick<PrintConfig, 'deliveryQr'>): boolean {
+  return config.deliveryQr === true && receiptOrderTypeLabel(order) === DELIVERY_RECEIPT_LABEL;
+}
+
+// A MATRIZ do QR do entregador desta comanda, ou `null` (sem QR: chave desligada, retirada/mesa,
+// id que não dá código, ou o gerador não conseguiu). Montada AQUI, sem internet.
+function receiptDeliveryQrModules(order: Order, config: PrintConfig): string[] | null {
+  if (!receiptHasDeliveryQr(order, config)) return null;
+  return deliveryQrModules(deliveryQrText(order.id));
+}
+
+// A COMANDA COMPLETA DO CAIXA: o corpo de sempre e, quando vale, o QR do entregador no FIM, com
+// o número do pedido GRANDE (a saída quando o QR não lê). Chave desligada/ausente = o documento
+// de sempre, byte a byte. VIA DE SETOR NUNCA LEVA (buildFullStationLayout usa o corpo).
+// ESPELHA buildReceiptLayout de src/lib/desktop-print-config.ts.
 function buildReceiptLayout(order: Order, store: Store, config: PrintConfig): ReceiptBlock[] {
+  if (!receiptHasDeliveryQr(order, config)) return buildReceiptBodyLayout(order, store, config);
+  const blocks = buildReceiptBodyLayout(order, store, { ...config, bigOrderNumber: true });
+  const modules = receiptDeliveryQrModules(order, config);
+  return modules ? [...blocks, { kind: 'qr', modules, align: 'center', large: true }] : blocks;
+}
+
+// O DOCUMENTO DA COMANDA sem o QR (o corpo de sempre). ESPELHA buildReceiptBodyLayout do web.
+function buildReceiptBodyLayout(order: Order, store: Store, config: PrintConfig): ReceiptBlock[] {
   const blocks: ReceiptBlock[] = [];
   const text = (block: Omit<Extract<ReceiptBlock, { kind: 'text' }>, 'kind'>) => blocks.push({ kind: 'text', ...block });
   const row = (block: Omit<Extract<ReceiptBlock, { kind: 'row' }>, 'kind'>) => blocks.push({ kind: 'row', ...block });
@@ -5114,7 +5592,12 @@ function buildReceiptLayout(order: Order, store: Store, config: PrintConfig): Re
   }
   rule(true);
   const orderLabel = `PEDIDO #${orderDisplayNumber(order)}`;
-  if (config.showDateTime) row({ left: orderLabel, right: formatOrderDateTime(order.created_at, store.timezone), strong: true });
+  if (config.bigOrderNumber === true) {
+    // NÚMERO EM LETRA GRANDE (opção da loja): sozinho na linha, do tamanho do tipo do pedido;
+    // a data desce para a linha de baixo. Desligado, o bloco abaixo é o de sempre.
+    text({ text: orderLabel, align: 'center', strong: true, big: true });
+    if (config.showDateTime) text({ text: formatOrderDateTime(order.created_at, store.timezone), align: 'center' });
+  } else if (config.showDateTime) row({ left: orderLabel, right: formatOrderDateTime(order.created_at, store.timezone), strong: true });
   else text({ text: orderLabel, strong: true });
   rule();
   text({ text: `CLIENTE: ${receiptCustomerName(order.customer_name)}` });
@@ -5253,7 +5736,8 @@ function buildFullStationLayout(
   station: PrintStation,
   outage = false,
 ): ReceiptBlock[] {
-  const blocks = buildReceiptLayout(order, store, config);
+  // O CORPO, nunca a comanda do caixa: via de setor não leva o QR do entregador.
+  const blocks = buildReceiptBodyLayout(order, store, config);
   return outage ? [...stationOutageBlocks(station.name), ...blocks] : blocks;
 }
 
@@ -5285,7 +5769,7 @@ function escapeHtml(value: unknown): string {
 
 // Generate Receipt HTML — usado quando a impressão nativa falha. Mesmas regras de
 // conteúdo da comanda (tamanho limpo, sabor sem preço, dinheiro com vírgula).
-function generateReceiptHtml(order: Order, store: Store): string {
+function generateReceiptHtml(order: Order, store: Store, bigOrderNumber = false): string {
   const lines: string[] = [];
 
   lines.push(`<div style="text-align: center; font-weight: bold; font-size: 14px;">${escapeHtml(store.name)}</div>`);
@@ -5303,8 +5787,17 @@ function generateReceiptHtml(order: Order, store: Store): string {
     );
   }
   lines.push('<hr>');
-  lines.push(`<div><strong>PEDIDO #${escapeHtml(orderDisplayNumber(order))}</strong></div>`);
-  lines.push(`<div>${escapeHtml(formatOrderDateTime(order.created_at, store.timezone))}</div>`);
+  // Número em letra grande (opção da loja): do tamanho do tipo do pedido, centralizado.
+  if (bigOrderNumber) {
+    lines.push(
+      `<div style="text-align: center; font-weight: bold; font-size: 16px;">` +
+        `PEDIDO #${escapeHtml(orderDisplayNumber(order))}</div>`,
+    );
+    lines.push(`<div style="text-align: center;">${escapeHtml(formatOrderDateTime(order.created_at, store.timezone))}</div>`);
+  } else {
+    lines.push(`<div><strong>PEDIDO #${escapeHtml(orderDisplayNumber(order))}</strong></div>`);
+    lines.push(`<div>${escapeHtml(formatOrderDateTime(order.created_at, store.timezone))}</div>`);
+  }
   lines.push('<hr>');
   lines.push(`<div>CLIENTE: ${escapeHtml(receiptCustomerName(order.customer_name))}</div>`);
   lines.push(`<div>FONE: ${escapeHtml(formatReceiptPhone(order.customer_phone))}</div>`);
