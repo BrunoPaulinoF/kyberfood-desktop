@@ -1,5 +1,5 @@
 ; ============================================================================
-; TEMPLATE DO INSTALADOR NSIS — CÓPIA do tauri-bundler, com QUATRO mudanças.
+; TEMPLATE DO INSTALADOR NSIS — CÓPIA do tauri-bundler, com CINCO mudanças.
 ;
 ; Por que existe: o Tauri 1.x não tem opção de configuração para o atalho da
 ; área de trabalho (não há hook nem campo em `bundle.windows.nsis`), e o
@@ -9,7 +9,7 @@
 ; ORIGEM: tooling/bundler/src/bundle/windows/templates/installer.nsi da tag
 ; tauri-cli-v1.6.3 (a versão em package-lock.json), byte a byte igual ao 1.x.
 ;
-; AO ATUALIZAR O TAURI: recopie o template da tag nova e refaça as QUATRO mudanças
+; AO ATUALIZAR O TAURI: recopie o template da tag nova e refaça as CINCO mudanças
 ; abaixo — elas estão marcadas com "[KYBERFOOD]" e são o que a trava
 ; src/lib/desktop-nsis-template.test.ts procura. Recopiar sem refazê-las volta a
 ; marcar o atalho, e nada acusa.
@@ -32,6 +32,10 @@
 ;   não pode ser executado em seu PC") e Windows 7 ou mais antigo (o .exe pede
 ;   funções do Windows 8+). Diz o porquê e oferece o download da versão Windows 7,
 ;   que tem instalador próprio (ARCH x86, onde este bloco nem é compilado).
+; MUDANÇA 5 — o instalador diz QUEM o publica ("CompanyName" nas propriedades do
+;   .exe, vindo de `bundle.publisher`). O template do Tauri 1.x não grava esse
+;   campo, e um instalador sem assinatura E sem empresa é o perfil que o
+;   Windows Defender acusa por heurística.
 ; ============================================================================
 
 Unicode true
@@ -108,6 +112,8 @@ VIProductVersion "${VERSIONWITHBUILD}"
 VIAddVersionKey "ProductName" "${PRODUCTNAME}"
 VIAddVersionKey "FileDescription" "${PRODUCTNAME}"
 VIAddVersionKey "LegalCopyright" "${COPYRIGHT}"
+; [KYBERFOOD] mudança 5: a empresa nas propriedades do instalador (bundle.publisher).
+VIAddVersionKey "CompanyName" "${MANUFACTURER}"
 VIAddVersionKey "FileVersion" "${VERSION}"
 VIAddVersionKey "ProductVersion" "${VERSION}"
 

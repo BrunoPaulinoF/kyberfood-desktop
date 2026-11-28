@@ -197,6 +197,43 @@ fn build_escpos(content: &str, font_pt: f64) -> Vec<u8> {
     bytes
 }
 
+/// A comanda em TEXTO PURO, para a impressora no driver "Generic / Text Only" (o front decide
+/// pelo driver, `printer-driver.ts`, e pede com `plain_text: true`).
+///
+/// POR QUE: a Urmet Daruma em modo NATIVO (Cid Lanches, 28/11/2026) não fala ESC/POS — ela
+/// imprimia o "!" de cada `GS !`, o QR raster como lixo e o corte. Aqui não sai NENHUM byte de
+/// comando: nem `ESC @`, nem `ESC M`, nem `ESC E`/`GS !` (a marca de destaque é tirada e a
+/// linha sai como texto), nem `GS V` (só avanço de papel para rasgar na serrilha). O corpo
+/// passa pelo MESMO `to_ascii_bytes` (bytes de controle do pedido continuam virando espaço).
+fn escpos_plain_text(content: &str) -> Vec<u8> {
+    let mut bytes: Vec<u8> = Vec::new();
+    for line in content.lines() {
+        let (text, _, _) = split_emphasis(line);
+        bytes.extend_from_slice(&to_ascii_bytes(text));
+        bytes.push(b'\n');
+    }
+    // Sem guilhotina: o papel avança até a serrilha da tampa.
+    bytes.extend_from_slice(b"\n\n\n\n\n\n");
+    bytes
+}
+
+/// O DRIVER da impressora escolhida (ver `win_print::printer_driver`). `None` = não deu para
+/// ler, e o front imprime como HOJE. `async` pelo mesmo motivo do `get_printers` (impressora de
+/// rede desligada demora a responder).
+#[tauri::command(async)]
+fn get_printer_driver(printer_name: Option<String>) -> Option<String> {
+    let printer = printer_name.filter(|p| !p.trim().is_empty())?;
+    #[cfg(target_os = "windows")]
+    {
+        win_print::printer_driver(&printer)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = printer;
+        None
+    }
+}
+
 /// Fallback: gera um PDF e o entrega ao leitor padrão pelo verbo `printto` do Windows.
 /// Depende de haver um leitor de PDF associado (nem sempre presente) — por isso é o
 /// PLANO B, usado só quando a impressão RAW falha (ex.: impressora não-térmica).
@@ -278,9 +315,10 @@ fn print_receipt(
     content: String,
     width: Option<i32>,
     font_size: Option<f64>,
+    plain_text: Option<bool>,
 ) -> Result<(), String> {
     let _guard = lock_printing();
-    print_receipt_impl(printer_name, content, width, font_size)
+    print_receipt_impl(printer_name, content, width, font_size, plain_text == Some(true))
 }
 
 /// UMA impressão por vez, e FORA da thread principal.
@@ -312,6 +350,7 @@ fn print_receipt_impl(
     content: String,
     width: Option<i32>,
     font_size: Option<f64>,
+    plain_text: bool,
 ) -> Result<(), String> {
     // Sem impressora configurada não há para onde imprimir — a antiga "Default"
     // era fictícia e falhava silenciosamente. Erro claro para o front exibir.
@@ -326,8 +365,9 @@ fn print_receipt_impl(
 
     #[cfg(target_os = "windows")]
     {
-        // 1) Caminho confiável: RAW/ESC-POS direto no spooler.
-        let raw_bytes = build_escpos(&content, font_pt);
+        // 1) Caminho confiável: RAW/ESC-POS direto no spooler. `plain_text` (só o `true`
+        // explícito do front) = impressora no driver Genérico/Somente Texto: texto puro.
+        let raw_bytes = if plain_text { escpos_plain_text(&content) } else { build_escpos(&content, font_pt) };
         match win_print::send_raw(&printer, &raw_bytes) {
             Ok(()) => return Ok(()),
             Err(raw_err) => {
@@ -348,6 +388,7 @@ fn print_receipt_impl(
     // On macOS/Linux, use lp command (usado no desenvolvimento).
     #[cfg(not(target_os = "windows"))]
     {
+        let _ = plain_text;
         let temp_path = render_receipt_pdf(&content, receipt_width_chars, font_pt)?;
         // "-d" e o nome da impressora precisam ser argv SEPARADOS —
         // "-d nome" em um único argumento não é reconhecido pelo lp.
@@ -408,7 +449,7 @@ fn print_receipt_graphic_impl(
             Err(e) => e,
         };
         // Degrada para o modo texto (RAW de texto e, falhando também, PDF).
-        return print_receipt_impl(Some(printer), fallback_content, Some(receipt_width_chars), Some(font_pt))
+        return print_receipt_impl(Some(printer), fallback_content, Some(receipt_width_chars), Some(font_pt), false)
             .map_err(|text_err| format!("Grafico: {} | {}", graphic_err, text_err));
     }
 
@@ -417,7 +458,7 @@ fn print_receipt_graphic_impl(
         // No desenvolvimento (macOS/Linux) não há spooler RAW: valida o layout e cai no PDF
         // de texto, como o modo de sempre.
         receipt_raster::build_escpos_graphic_qr_optional(&layout, receipt_width_chars, font_pt)?;
-        print_receipt_impl(Some(printer), fallback_content, Some(receipt_width_chars), Some(font_pt))
+        print_receipt_impl(Some(printer), fallback_content, Some(receipt_width_chars), Some(font_pt), false)
     }
 }
 
@@ -481,7 +522,7 @@ fn print_receipt_with_qr_impl(
     #[cfg(not(target_os = "windows"))]
     {
         let _ = build_escpos_with_qr(&content, font_pt, qr.as_deref(), receipt_width_chars);
-        print_receipt_impl(Some(printer), content, Some(receipt_width_chars), Some(font_pt))
+        print_receipt_impl(Some(printer), content, Some(receipt_width_chars), Some(font_pt), false)
     }
 }
 
@@ -837,6 +878,7 @@ fn main() {
         })
         .invoke_handler(tauri::generate_handler![
             get_printers,
+            get_printer_driver,
             print_receipt,
             print_receipt_graphic,
             print_receipt_with_qr,
@@ -852,8 +894,14 @@ fn main() {
             // Garante que o app sempre inicie junto com o Windows (na bandeja).
             // O usuário pode desativar manualmente pelo Gerenciador de Tarefas,
             // mas por padrão deixamos habilitado para nunca perder um pedido.
+            // Só GRAVA quando não está ligado: regravar a chave Run do registro a cada
+            // início é o padrão que o Windows Defender acusa por heurística. Desligado
+            // pelo Gerenciador de Tarefas (ou leitura que falhou) cai no `enable()` de
+            // sempre, então o comportamento visível não muda.
             let autostart = app.autolaunch();
-            let _ = autostart.enable();
+            if !matches!(autostart.is_enabled(), Ok(true)) {
+                let _ = autostart.enable();
+            }
 
             // Check if we should start minimized
             let args: Vec<String> = std::env::args().collect();

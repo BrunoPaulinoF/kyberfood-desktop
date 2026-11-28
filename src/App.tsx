@@ -10,6 +10,7 @@ import {
   type ClockSkewNotice,
 } from './clock-skew';
 import { orderDisplayNumber } from './order-display';
+import { isTextOnlyPrinterDriver, printerModeForDriver, textOnlyColumns } from './printer-driver';
 import {
   COURIER_LIST_DEADLINE_MS,
   COURIER_QUEUE_FULL_TEXT,
@@ -1212,6 +1213,35 @@ function sameJson(a: unknown, b: unknown): boolean {
  */
 const browserFallbackOrderIds = new Set<string>();
 
+/**
+ * DRIVER de cada impressora do Windows (`get_printer_driver` do Rust), por 5 min. É o que liga o
+ * MODO SIMPLES automático (`./printer-driver.ts`): driver "Generic / Text Only" = comanda em
+ * texto puro. `null` = não deu para ler, e a comanda sai como HOJE. Nunca rejeita.
+ */
+const PRINTER_DRIVER_CACHE_MS = 5 * 60_000;
+const printerDriverCache = new Map<string, { driver: string | null; at: number }>();
+
+async function readPrinterDriver(printerName: string | null | undefined): Promise<string | null> {
+  const name = typeof printerName === 'string' ? printerName : '';
+  if (!name.trim()) return null;
+  const cached = printerDriverCache.get(name);
+  if (cached && Date.now() - cached.at < PRINTER_DRIVER_CACHE_MS) return cached.driver;
+  let driver: string | null = null;
+  try {
+    const raw = await invoke('get_printer_driver', { printerName: name });
+    driver = typeof raw === 'string' && raw.trim() ? raw.trim() : null;
+  } catch {
+    driver = null;
+  }
+  printerDriverCache.set(name, { driver, at: Date.now() });
+  return driver;
+}
+
+/** A impressora está no driver Genérico / Somente Texto? Na dúvida, não (a comanda de hoje). */
+async function printerIsTextOnly(printerName: string | null | undefined): Promise<boolean> {
+  return isTextOnlyPrinterDriver(await readPrinterDriver(printerName));
+}
+
 const DEFAULT_SETTINGS: Settings = {
   autoPrint: true,
   soundEnabled: true,
@@ -1929,6 +1959,15 @@ function App() {
     let cancelled = false;
     let retryTimer: ReturnType<typeof setTimeout> | null = null;
 
+    // A impressora do CAIXA, o driver e o modo decidido (`printer-driver.ts`), para o servidor
+    // saber como cada loja imprime. Sem impressora escolhida, nada vai (o corpo de sempre).
+    const heartbeatPrinterFields = async (): Promise<Record<string, string | null>> => {
+      const printerName = settingsRef.current.selectedPrinter;
+      if (!printerName) return {};
+      const driver = await readPrinterDriver(printerName);
+      return { printer_name: printerName, printer_driver: driver, printer_mode: driver ? printerModeForDriver(driver) : null };
+    };
+
     const sendHeartbeat = async (attempt = 0) => {
       if (cancelled) return;
       // Trava contra rajada: batida nova (não retentativa) a menos de 5 s da anterior não sai.
@@ -1960,7 +1999,7 @@ function App() {
           {
             method: 'POST',
             headers: { 'Content-Type': 'application/json', ...(await getAuthHeaders()) },
-            body: { device_id: getDeviceId(), app_version: appVersion || null },
+            body: { device_id: getDeviceId(), app_version: appVersion || null, ...(await heartbeatPrinterFields()) },
           }
         );
         // 401 = o token da sessão não vale mais. Não adianta repetir a batida com ele: a
@@ -2537,11 +2576,15 @@ function App() {
     try {
       // Sem avanço extra de linhas: o build_escpos do Rust já avança o papel e corta. O
       // pedido de origem foi justamente sobra de papel em branco.
+      // MODO SIMPLES (driver Genérico/Somente Texto): o texto do job já vem montado pelo painel
+      // (sem refazer a largura), mas sai sem nenhum comando ESC/GS.
+      const plain = await printerIsTextOnly(printerName);
       await invoke('print_receipt', {
         printerName,
         content: String(claimed.content || ''),
         width: Number(claimed.paper_width) || 48,
         fontSize: Number(claimed.font_size_pt) || FONT_SIZE_PT.normal,
+        ...(plain ? { plainText: true } : {}),
       });
       setPrintError(null);
       await finishPrintJob(jobId, 'printed', null);
@@ -2851,8 +2894,16 @@ function App() {
       // Generate plain text receipt for thermal printer (respeita a config do lojista)
       // `deliveryQr: true` = o TESTE do QR pedido pelo painel ANTES de a chave estar ligada
       // ("em teste"): só esta impressão sai com o QR; a configuração da loja não muda.
-      const cfg = options?.deliveryQr === true ? { ...printConfigRef.current, deliveryQr: true } : printConfigRef.current;
-      const receiptText = encodeReceiptText(buildReceiptDoc(order, store!, cfg)) + '\n\n\n';
+      const baseCfg = options?.deliveryQr === true ? { ...printConfigRef.current, deliveryQr: true } : printConfigRef.current;
+      // MODO SIMPLES AUTOMÁTICO (`./printer-driver.ts`): impressora no driver "Generic / Text
+      // Only" recebe texto puro — sem gráfico (mesmo com `fontStyle: 'graphic'`), sem QR (o
+      // número sai como sem QR) e com 46 colunas no 80 mm. Outro driver ou leitura que falhou =
+      // a comanda de hoje, byte a byte.
+      const textOnly = await printerIsTextOnly(printerName);
+      const cfg: PrintConfig = textOnly ? { ...baseCfg, fontStyle: 'printer', deliveryQr: false } : baseCfg;
+      const receiptText = textOnly
+        ? encodeReceiptText(layoutToLines(buildReceiptLayout(order, store!, cfg), textOnlyColumns(cfg.paperWidth), true)) + '\n\n\n'
+        : encodeReceiptText(buildReceiptDoc(order, store!, cfg)) + '\n\n\n';
       // MODO GRÁFICO: o mesmo documento vai como blocos (JSON) e o Rust o desenha como
       // imagem com a fonte embutida. O texto de sempre viaja junto como fallback — se o
       // spooler recusar o raster, a comanda sai no modo texto em vez de não sair.
@@ -2890,6 +2941,7 @@ function App() {
               content: receiptText,
               width: cfg.paperWidth,
               fontSize: FONT_SIZE_PT[cfg.fontSize],
+              ...(textOnly ? { plainText: true } : {}),
             });
           }
         } catch (err) {
@@ -2970,6 +3022,17 @@ function App() {
    * spooler recusar.
    */
   const sendLayoutToPrinter = async (printerName: string, blocks: ReceiptBlock[], cfg: PrintConfig) => {
+    // MODO SIMPLES (driver Genérico/Somente Texto, `./printer-driver.ts`): texto puro, 46 colunas.
+    if (await printerIsTextOnly(printerName)) {
+      await invoke('print_receipt', {
+        printerName,
+        content: encodeReceiptText(layoutToLines(blocks, textOnlyColumns(cfg.paperWidth), true)) + '\n\n\n',
+        width: cfg.paperWidth,
+        fontSize: FONT_SIZE_PT[cfg.fontSize],
+        plainText: true,
+      });
+      return;
+    }
     const content = encodeReceiptText(layoutToLines(blocks, cfg.paperWidth)) + '\n\n\n';
     if (cfg.fontStyle === 'graphic') {
       await invoke('print_receipt_graphic', {
@@ -5465,7 +5528,15 @@ const INDENT_TEXT = '  ';
 // Achata o documento em linhas de largura fixa — o formato do modo TEXTO, o mesmo que a
 // comanda sempre teve. O `space` NÃO vira linha em branco (cada linha é bobina gasta).
 // ESPELHA layoutToLines de src/lib/desktop-print-config.ts.
-function layoutToLines(blocks: ReceiptBlock[], width: number): ReceiptLine[] {
+// MODO SIMPLES (impressora sem ESC/POS, `./printer-driver.ts`): a linha ENORME não tem largura
+// dupla, então sai centralizada na largura INTEIRA, em destaque comum (a marca vira texto puro).
+function textOnlyBlock(block: ReceiptBlock): ReceiptBlock {
+  if (block.kind !== 'text' || !block.huge) return block;
+  return { ...block, huge: false, strong: true, align: 'center' };
+}
+
+// `textOnly` = modo simples (ver `textOnlyBlock`). Ausente = o de sempre, byte a byte.
+function layoutToLines(blocks: ReceiptBlock[], width: number, textOnly = false): ReceiptLine[] {
   const rule = (char: string) => char.repeat(width);
   const center = (text: string) => {
     const t = text.slice(0, width);
@@ -5475,7 +5546,8 @@ function layoutToLines(blocks: ReceiptBlock[], width: number): ReceiptLine[] {
   const rightAlign = (text: string) => ' '.repeat(Math.max(0, width - text.length)) + text;
 
   const lines: ReceiptLine[] = [];
-  for (const block of blocks) {
+  for (const original of blocks) {
+    const block = textOnly ? textOnlyBlock(original) : original;
     switch (block.kind) {
       case 'rule':
         lines.push({ text: rule(block.double ? '=' : '-') });

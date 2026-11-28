@@ -56,6 +56,35 @@ struct PrinterInfo4W {
     attributes: Dword,
 }
 
+/// `PRINTER_INFO_2W` completo (a ordem e os tipos são os do `winspool.h`): o app só lê
+/// `p_driver_name`, mas a struct inteira precisa estar certa porque o Windows a escreve
+/// inteira no buffer. É daqui que sai o DRIVER da impressora — o "Generic / Text Only" da
+/// Daruma em modo nativo, que imprime os comandos ESC/POS como texto (ver `printer_driver`).
+#[repr(C)]
+struct PrinterInfo2W {
+    p_server_name: *const u16,
+    p_printer_name: *const u16,
+    p_share_name: *const u16,
+    p_port_name: *const u16,
+    p_driver_name: *const u16,
+    p_comment: *const u16,
+    p_location: *const u16,
+    p_dev_mode: *mut c_void,
+    p_sep_file: *const u16,
+    p_print_processor: *const u16,
+    p_datatype: *const u16,
+    p_parameters: *const u16,
+    p_security_descriptor: *mut c_void,
+    attributes: Dword,
+    priority: Dword,
+    default_priority: Dword,
+    start_time: Dword,
+    until_time: Dword,
+    status: Dword,
+    c_jobs: Dword,
+    average_ppm: Dword,
+}
+
 #[repr(C)]
 struct ShellExecuteInfoW {
     cb_size: Dword,
@@ -94,6 +123,7 @@ extern "system" {
         returned: *mut Dword,
     ) -> Bool32;
     fn GetDefaultPrinterW(buffer: *mut u16, size: *mut Dword) -> Bool32;
+    fn GetPrinterW(printer: Handle, level: Dword, printer_info: *mut u8, buf_size: Dword, needed: *mut Dword) -> Bool32;
 }
 
 #[link(name = "shell32")]
@@ -226,6 +256,50 @@ pub fn list_printers() -> Vec<(String, bool)> {
         printers.push((name, is_default));
     }
     printers
+}
+
+/// Nome do DRIVER da impressora (`GetPrinterW` nível 2 → `pDriverName`), em UTF-16 como o
+/// nome. `None` = não deu para ler (impressora sumiu, sem permissão, buffer recusado): quem
+/// chama trata como "não sei" e imprime como HOJE — leitura que falhou nunca muda a comanda.
+///
+/// Só LÊ: abre a impressora sem pedir acesso de administração (`defaults` nulo, o mesmo
+/// `OpenPrinterW` da impressão) e fecha pelo `Drop`.
+pub fn printer_driver(printer: &str) -> Option<String> {
+    if printer.trim().is_empty() {
+        return None;
+    }
+    let printer_name = wide(printer);
+    let mut handle: Handle = std::ptr::null_mut();
+    let opened = unsafe { OpenPrinterW(printer_name.as_ptr(), &mut handle, std::ptr::null_mut()) };
+    if opened == 0 || handle.is_null() {
+        return None;
+    }
+    let handle = PrinterHandle(handle);
+
+    // Primeira chamada com buffer vazio: ela FALHA e devolve em `needed` o tamanho real.
+    let mut needed: Dword = 0;
+    unsafe { GetPrinterW(handle.0, 2, std::ptr::null_mut(), 0, &mut needed) };
+    if needed == 0 {
+        return None;
+    }
+    // Mesmo alinhamento de ponteiro do `list_printers` (a struct tem ponteiros).
+    let word = std::mem::size_of::<u64>();
+    let words = (needed as usize + word - 1) / word;
+    let mut buffer = vec![0u64; words];
+    let buffer_bytes = buffer.as_mut_ptr() as *mut u8;
+    let ok = unsafe { GetPrinterW(handle.0, 2, buffer_bytes, needed, &mut needed) };
+    if ok == 0 {
+        return None;
+    }
+    // O nome aponta para DENTRO de `buffer`, que continua vivo até o fim da função.
+    let info = buffer_bytes as *const PrinterInfo2W;
+    let driver = unsafe { read_wide((*info).p_driver_name) };
+    let driver = driver.trim().to_string();
+    if driver.is_empty() {
+        None
+    } else {
+        Some(driver)
+    }
 }
 
 /// Manda os bytes da comanda direto ao spooler no formato RAW (ESC/POS).
