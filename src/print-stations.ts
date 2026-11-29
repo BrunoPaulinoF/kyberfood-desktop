@@ -207,6 +207,45 @@ export function stationOutageBlocks(stationName: string): StationBlock[] {
   ];
 }
 
+/**
+ * ACRÉSCIMO DE UM PEDIDO JÁ IMPRESSO (Hot Pizza, 28/11/2026: a cliente pediu a pizza e, dois
+ * minutos depois, o refrigerante). O acréscimo é um pedido com SÓ os itens novos, marcado com
+ * `metadata.addon_of` (o pedido ORIGINAL). A comanda dele abre com esta faixa, enorme, antes de
+ * tudo: quem pega o papel precisa entender de relance que NÃO é pedido novo, que só estes itens
+ * são novos e que ele vai grampeado no primeiro. Mora AQUI porque este é o único arquivo igual
+ * byte a byte no site e no app: a comanda do caixa (os quatro renderizadores) e a via do setor
+ * leem a MESMA faixa. Pedido sem a marca não ganha linha nenhuma.
+ */
+export const ORDER_ADDON_RECEIPT_TITLE = 'ACRESCIMO';
+
+/** O número do pedido ORIGINAL de um acréscimo (`metadata.addon_of.order_number`), ou ''. */
+export function orderAddonOriginalNumber(order: { metadata?: any } | null | undefined): string {
+  const marker = order?.metadata?.addon_of;
+  if (!marker || typeof marker !== 'object') return '';
+  const raw = String(marker.order_number ?? '').trim();
+  // Só o formato de número de pedido ("4742", "4742-2", o legado do UUID): texto livre aqui
+  // seria uma linha da comanda escrita por quem não é a loja.
+  return /^[A-Za-z0-9-]{1,16}$/.test(raw) ? raw : '';
+}
+
+/** A faixa do topo da comanda do acréscimo. Número vazio = nenhuma linha. */
+export function orderAddonBlocks(originalNumber: string): StationBlock[] {
+  if (!originalNumber) return [];
+  return [
+    { kind: 'text', text: ORDER_ADDON_RECEIPT_TITLE, align: 'center', strong: true, big: true, huge: true },
+    { kind: 'text', text: `DO PEDIDO #${originalNumber}`, align: 'center', strong: true, big: true, huge: true },
+    { kind: 'text', text: `GRAMPEAR NO PEDIDO #${originalNumber}`, align: 'center', strong: true, big: true },
+    { kind: 'text', text: 'SO ESTES ITENS SAO NOVOS', align: 'center', strong: true },
+    { kind: 'text', text: `NAO REFAZER O PEDIDO #${originalNumber}`, align: 'center', strong: true },
+    { kind: 'rule', double: true },
+  ];
+}
+
+/** A linha de quem despacha (comanda do caixa, logo abaixo do total): os dois saem juntos. */
+export function orderAddonDispatchLine(originalNumber: string): string {
+  return originalNumber ? `SAI JUNTO COM O PEDIDO #${originalNumber}` : '';
+}
+
 export interface StationTicketItem {
   quantity?: unknown;
   product_name?: unknown;
@@ -231,6 +270,8 @@ export interface StationTicketInput {
   orderNotes?: unknown;
   /** A via está saindo no caixa porque a impressora do setor não respondeu. */
   outage?: boolean;
+  /** Número do pedido ORIGINAL quando este é um ACRÉSCIMO (`orderAddonOriginalNumber`); vazio = pedido comum. */
+  addonOf?: string | null;
 }
 
 /** O que vem de cada projeto (site/app): os MESMOS ajudantes e rótulos da comanda do caixa. */
@@ -253,6 +294,8 @@ export function buildStationTicketLayout(input: StationTicketInput, deps: Statio
   if (input.outage) blocks.push(...stationOutageBlocks(input.stationName));
   blocks.push({ kind: 'text', text: cleanStationName(input.stationName).toUpperCase(), align: 'center', strong: true, big: true });
   blocks.push({ kind: 'rule', double: true });
+  // ACRÉSCIMO: a mesma faixa da comanda do caixa — é a via do setor que vai para a cozinha.
+  blocks.push(...orderAddonBlocks(String(input.addonOf || '')));
   blocks.push({ kind: 'text', text: input.typeLabel, align: 'center', strong: true, big: true });
   if (input.scheduledText) {
     blocks.push({ kind: 'rule', double: true });

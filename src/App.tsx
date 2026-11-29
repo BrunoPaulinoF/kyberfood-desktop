@@ -36,6 +36,10 @@ import {
 import {
   buildStationTicketLayout,
   normalizePrintStations,
+  ORDER_ADDON_RECEIPT_TITLE,
+  orderAddonBlocks,
+  orderAddonDispatchLine,
+  orderAddonOriginalNumber,
   splitItemsByStation,
   stationOutageBlocks,
   stationPrintTarget,
@@ -339,6 +343,31 @@ interface PrintConfig {
    * liga; ausente = a comanda de sempre. ESPELHA `deliveryQr` de src/lib/desktop-print-config.ts.
    */
   deliveryQr: boolean;
+  /**
+   * TEMPOS MÉDIOS da loja para a PREVISÃO DE ENTREGA da comanda. Chega pelo heartbeat dentro do
+   * `print_config` (não é configuração salva). Ausente = comanda sem a linha.
+   * ESPELHA `averageTimes` de src/lib/desktop-print-config.ts.
+   */
+  averageTimes?: ReceiptAverageTimes | null;
+}
+
+/** Tempo médio em minutos; `null` = loja sem tempo cadastrado. ESPELHA o web. */
+interface ReceiptAverageTimes {
+  deliveryMinutes: number | null;
+  pickupMinutes: number | null;
+}
+
+/** Minutos válidos (> 0) ou `null`, guardando por TIPO (`Number(null)` seria 0). */
+function positiveMinutes(value: unknown): number | null {
+  const n = typeof value === 'number' ? value : typeof value === 'string' && value.trim() ? Number(value) : NaN;
+  return Number.isFinite(n) && n > 0 ? Math.round(n) : null;
+}
+
+/** Os tempos que o heartbeat mandou em `print_config.averageTimes`; formato estranho = `null`. */
+function readAverageTimes(value: unknown): ReceiptAverageTimes | null {
+  if (!value || typeof value !== 'object') return null;
+  const raw = value as Record<string, unknown>;
+  return { deliveryMinutes: positiveMinutes(raw.deliveryMinutes), pickupMinutes: positiveMinutes(raw.pickupMinutes) };
 }
 
 const DEFAULT_PRINT_CONFIG: PrintConfig = {
@@ -425,6 +454,8 @@ function normalizePrintConfig(value: any): PrintConfig {
     stations: normalizePrintStations(raw.stations),
     // `=== true`: só a escolha explícita (com o teste do QR confirmado no painel).
     deliveryQr: raw.deliveryQr === true,
+    // Tempos médios da loja (o heartbeat manda junto; não é configuração salva).
+    averageTimes: readAverageTimes(raw.averageTimes),
   };
 }
 
@@ -524,6 +555,8 @@ export interface Order {
   increase_amount?: number | null;
   coupon_code?: string | null;
   scheduled_at?: string | null;
+  /** Quando o pedido foi CONFIRMADO (gatilho do banco): base da PREVISÃO DE ENTREGA. */
+  confirmed_at?: string | null;
   payment_method: string;
   payment_status: string;
   // Troco (pedidos antigos, sem metadata.saipos.payment_types).
@@ -555,6 +588,8 @@ export interface Order {
     table?: { id?: unknown; label?: unknown } | null;
     /** `false` = pedido do salão que vai SÓ para a tela da cozinha (sem comanda automática). */
     auto_print?: boolean | null;
+    /** ACRÉSCIMO de um pedido já impresso: o pedido ORIGINAL (ver print-stations.ts). */
+    addon_of?: { order_id?: string | null; order_number?: string | null } | null;
   } | null;
 }
 
@@ -2995,7 +3030,7 @@ function App() {
       if (podeAbrirJanela && !reimpressao) browserFallbackOrderIds.add(order.id);
       // O HTML de fallback sai SEM o QR (é texto); com a chave do QR o número sai grande, como
       // na comanda de papel.
-      const receiptHtml = podeAbrirJanela ? generateReceiptHtml(order, store!, printConfigRef.current.bigOrderNumber === true || receiptHasDeliveryQr(order, printConfigRef.current)) : null;
+      const receiptHtml = podeAbrirJanela ? generateReceiptHtml(order, store!, printConfigRef.current.bigOrderNumber === true || receiptHasDeliveryQr(order, printConfigRef.current), printConfigRef.current.averageTimes ?? null) : null;
       const printWindow = receiptHtml ? window.open('', '_blank', 'width=400,height=600') : null;
       if (printWindow && receiptHtml) {
         printWindow.document.write(receiptHtml);
@@ -4336,6 +4371,8 @@ function App() {
           {selectedOrder ? (
             <OrderDetails 
               order={selectedOrder} 
+              averageTimes={printConfig.averageTimes ?? null}
+              timezone={store?.timezone ?? null}
               onPrint={() => printOrder(selectedOrder, { copies: 1 })}
               onUpdateStatus={(status) => updateOrderStatus(selectedOrder.id, status)}
               courierFetching={courierFetchingIds.has(selectedOrder.id)}
@@ -4732,11 +4769,16 @@ function LoginScreen({
 // Order Details Component
 function OrderDetails({
   order,
+  averageTimes = null,
+  timezone = null,
   onPrint,
   onUpdateStatus,
   courierFetching = false,
 }: {
   order: Order;
+  /** Tempos médios da loja: a PREVISÃO DE ENTREGA da tela é a mesma da comanda. */
+  averageTimes?: ReceiptAverageTimes | null;
+  timezone?: string | null;
   onPrint: () => void;
   onUpdateStatus: (status: string) => void;
   // A lista de entregadores deste pedido está sendo buscada: o botão "Saiu para Entrega" espera.
@@ -4754,6 +4796,16 @@ function OrderDetails({
         <StatusBadge status={order.status} large />
       </div>
 
+      {/* ACRÉSCIMO de um pedido já impresso: a mesma faixa da comanda, antes de tudo. */}
+      {orderAddonOriginalNumber(order) && (
+        <div className="rounded-lg p-3 mb-4 text-center font-extrabold tracking-wide bg-fuchsia-700 text-white">
+          <div className="text-2xl">{ORDER_ADDON_RECEIPT_TITLE} DO PEDIDO #{orderAddonOriginalNumber(order)}</div>
+          <div className="text-sm font-bold">
+            Grampear no pedido #{orderAddonOriginalNumber(order)} · só estes itens são novos
+          </div>
+        </div>
+      )}
+
       {/* TIPO DO PEDIDO em destaque, como na comanda impressa: a equipe olha a tela e o
           papel, e nos dois o tipo precisa ser a primeira coisa que salta aos olhos. */}
       <div
@@ -4764,6 +4816,13 @@ function OrderDetails({
         {/* Mesma regra da comanda (receiptOrderTypeLabel): pedido da mesa mostra a mesa. */}
         {orderTableName(order) ? orderTableName(order).toUpperCase() : isPickupOrder(order) ? 'RETIRADA NO BALCÃO' : 'ENTREGA'}
       </div>
+
+      {/* PREVISÃO DE ENTREGA, a mesma linha da comanda (receiptDeliveryForecastText). */}
+      {receiptDeliveryForecastText(order, averageTimes, timezone) && (
+        <div className="rounded-lg p-3 mb-4 text-center text-lg font-bold tracking-wide bg-gray-700 text-white">
+          {receiptDeliveryForecastText(order, averageTimes, timezone)}
+        </div>
+      )}
 
       {/* HORA MARCADA em destaque, como na comanda: o pedido agendado não pode ser produzido
           na hora por engano. */}
@@ -5389,6 +5448,9 @@ const RECEIPT_EMPHASIS_PREFIX = '\u0002';
 const RECEIPT_HUGE_PREFIX = '\u0003';
 // ESPELHA SCHEDULED_RECEIPT_LABEL de src/lib/desktop-print-config.ts.
 const SCHEDULED_RECEIPT_LABEL = 'HORA MARCADA';
+// ESPELHAM DELIVERY_FORECAST_RECEIPT_LABEL / PICKUP_FORECAST_RECEIPT_LABEL do web.
+const DELIVERY_FORECAST_RECEIPT_LABEL = 'PREVISAO DE ENTREGA:';
+const PICKUP_FORECAST_RECEIPT_LABEL = 'PREVISAO DE RETIRADA:';
 
 // ESPELHAM os rótulos de mesmo nome em src/lib/desktop-print-config.ts.
 const ORDER_NOTES_RECEIPT_LABEL = '*** OBSERVACAO DO PEDIDO ***';
@@ -5434,6 +5496,50 @@ function receiptOrderTypeLabel(order: Pick<Order, 'delivery_address' | 'notes' |
   const tableName = orderTableName(order);
   if (tableName) return `*** ${tableName.toUpperCase()} ***`;
   return isPickupOrder(order) ? PICKUP_RECEIPT_LABEL : DELIVERY_RECEIPT_LABEL;
+}
+
+// PREVISÃO DE ENTREGA: hora da CONFIRMAÇÃO + tempo médio da loja (entrega ou retirada). Não sai
+// com hora marcada, na mesa, sem `confirmed_at` ou sem tempo cadastrado. Nunca inventa hora.
+// ESPELHA receiptDeliveryForecast de src/lib/desktop-print-config.ts.
+function receiptDeliveryForecast(
+  order: Pick<Order, 'confirmed_at' | 'scheduled_at' | 'delivery_address' | 'notes' | 'metadata'>,
+  averageTimes: ReceiptAverageTimes | null | undefined,
+): { label: string; at: Date } | null {
+  if (order.scheduled_at) return null;
+  if (orderTableName(order)) return null;
+  const confirmedAt = typeof order.confirmed_at === 'string' && order.confirmed_at ? new Date(order.confirmed_at) : null;
+  if (!confirmedAt || Number.isNaN(confirmedAt.getTime())) return null;
+  const pickup = isPickupOrder(order);
+  const minutes = pickup ? averageTimes?.pickupMinutes : averageTimes?.deliveryMinutes;
+  if (typeof minutes !== 'number' || !Number.isFinite(minutes) || minutes <= 0) return null;
+  return {
+    label: pickup ? PICKUP_FORECAST_RECEIPT_LABEL : DELIVERY_FORECAST_RECEIPT_LABEL,
+    at: new Date(confirmedAt.getTime() + Math.round(minutes) * 60_000),
+  };
+}
+
+// "HH:MM" no relógio da loja.
+function formatOrderClock(date: Date, timezone?: string | null): string {
+  try {
+    return new Intl.DateTimeFormat('pt-BR', {
+      timeZone: timezone || 'America/Sao_Paulo',
+      hour: '2-digit',
+      minute: '2-digit',
+      hour12: false,
+    }).format(date);
+  } catch {
+    return `${String(date.getHours()).padStart(2, '0')}:${String(date.getMinutes()).padStart(2, '0')}`;
+  }
+}
+
+// "PREVISAO DE ENTREGA: 20:15" ou `null`. ESPELHA receiptDeliveryForecastText do web.
+function receiptDeliveryForecastText(
+  order: Pick<Order, 'confirmed_at' | 'scheduled_at' | 'delivery_address' | 'notes' | 'metadata'>,
+  averageTimes: ReceiptAverageTimes | null | undefined,
+  timezone?: string | null,
+): string | null {
+  const forecast = receiptDeliveryForecast(order, averageTimes);
+  return forecast ? `${forecast.label} ${formatOrderClock(forecast.at, timezone)}` : null;
 }
 
 // Sabores da pizza chegam como complementos do grupo "Sabores". Quando há mais de
@@ -5652,9 +5758,16 @@ function buildReceiptBodyLayout(order: Order, store: Store, config: PrintConfig)
   text({ text: store.name.toUpperCase(), align: 'center', strong: true });
   if (config.showStoreAddress && store.address) text({ text: store.address, align: 'center' });
   rule(true);
+  // ACRÉSCIMO DE UM PEDIDO JÁ IMPRESSO: a faixa ENORME antes de tudo (print-stations.ts, a mesma
+  // da via do setor). ESPELHA buildReceiptBodyLayout do web.
+  const addonOf = orderAddonOriginalNumber(order);
+  blocks.push(...orderAddonBlocks(addonOf));
   // TIPO DO PEDIDO, EM CIMA E EM DESTAQUE. Antes a retirada só aparecia no MEIO da ficha,
   // no lugar do endereço, e a entrega não aparecia em lugar nenhum.
   text({ text: receiptOrderTypeLabel(order), align: 'center', strong: true, big: true });
+  // PREVISÃO DE ENTREGA (confirmação + tempo médio), colada no tipo do pedido. Sem os dados, nada.
+  const forecast = receiptDeliveryForecastText(order, config.averageTimes, store.timezone);
+  if (forecast) text({ text: forecast, align: 'center', strong: true, big: true });
   // HORA MARCADA, ENORME e logo abaixo do tipo do pedido (antes era uma linha de "agendado" no
   // corpo de sempre e a equipe não lia). ESPELHA buildReceiptLayout do web.
   if (order.scheduled_at) {
@@ -5727,6 +5840,8 @@ function buildReceiptBodyLayout(order: Order, store: Store, config: PrintConfig)
     row({ left: 'Acrescimo', right: `+${money(order.increase_amount)}` });
   }
   text({ text: `TOTAL: ${money(order.total)}`, align: 'right', strong: true, big: true });
+  // ACRÉSCIMO: quem despacha manda os dois juntos (o total acima é só o deste papel).
+  if (addonOf) text({ text: orderAddonDispatchLine(addonOf), align: 'center', strong: true });
   rule(true);
 
   if (config.showPayment && (order.payment_method || order.metadata?.saipos?.payment_types?.length)) {
@@ -5793,6 +5908,7 @@ function buildOrderStationLayout(
       items,
       orderNotes: order.notes,
       outage,
+      addonOf: orderAddonOriginalNumber(order),
     },
     STATION_TICKET_DEPS,
   );
@@ -5841,16 +5957,35 @@ function escapeHtml(value: unknown): string {
 
 // Generate Receipt HTML — usado quando a impressão nativa falha. Mesmas regras de
 // conteúdo da comanda (tamanho limpo, sabor sem preço, dinheiro com vírgula).
-function generateReceiptHtml(order: Order, store: Store, bigOrderNumber = false): string {
+function generateReceiptHtml(
+  order: Order,
+  store: Store,
+  bigOrderNumber = false,
+  averageTimes: ReceiptAverageTimes | null = null,
+): string {
   const lines: string[] = [];
 
   lines.push(`<div style="text-align: center; font-weight: bold; font-size: 14px;">${escapeHtml(store.name)}</div>`);
   lines.push(`<div style="text-align: center; font-size: 10px;">${escapeHtml(store.address || '')}</div>`);
   lines.push('<hr>');
+  // ACRÉSCIMO: a MESMA faixa da comanda (print-stations.ts), ENORME, antes do tipo do pedido.
+  const addonOf = orderAddonOriginalNumber(order);
+  for (const block of orderAddonBlocks(addonOf)) {
+    if (block.kind === 'text') {
+      lines.push(`<div style="text-align: center; font-weight: bold; font-size: ${block.huge ? 24 : 15}px;">${escapeHtml(block.text)}</div>`);
+    } else if (block.kind === 'rule') {
+      lines.push('<hr>');
+    }
+  }
   lines.push(
     `<div style="text-align: center; font-weight: bold; font-size: 16px;">` +
       `${escapeHtml(receiptOrderTypeLabel(order))}</div>`,
   );
+  // PREVISÃO DE ENTREGA, a mesma linha da comanda (receiptDeliveryForecastText).
+  const forecast = receiptDeliveryForecastText(order, averageTimes, store.timezone);
+  if (forecast) {
+    lines.push(`<div style="text-align: center; font-weight: bold; font-size: 16px;">${escapeHtml(forecast)}</div>`);
+  }
   if (order.scheduled_at) {
     lines.push('<hr>');
     lines.push(
@@ -5917,6 +6052,7 @@ function generateReceiptHtml(order: Order, store: Store, bigOrderNumber = false)
   lines.push(`<div style="text-align: right;">Subtotal: ${formatReceiptMoney(order.subtotal)}</div>`);
   lines.push(`<div style="text-align: right;">Entrega: ${formatReceiptMoney(order.delivery_fee)}</div>`);
   lines.push(`<div style="text-align: right; font-weight: bold; font-size: 14px;">TOTAL: ${formatReceiptMoney(order.total)}</div>`);
+  if (addonOf) lines.push(`<div style="text-align: center; font-weight: bold; font-size: 14px;">${escapeHtml(orderAddonDispatchLine(addonOf))}</div>`);
   lines.push('<hr>');
   lines.push(`<div>PAGAMENTO: ${escapeHtml(formatOrderPayments(order))} ${order.payment_status === 'paid' ? '✓' : ''}</div>`);
   const receiptChange = resolveOrderChange(order);
