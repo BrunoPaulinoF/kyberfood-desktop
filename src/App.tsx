@@ -10,7 +10,7 @@ import {
   type ClockSkewNotice,
 } from './clock-skew';
 import { orderDisplayNumber } from './order-display';
-import { isTextOnlyPrinterDriver, printerModeForDriver, textOnlyColumns } from './printer-driver';
+import { decideSimplePrinter, textOnlyColumns } from './printer-driver';
 import {
   COURIER_LIST_DEADLINE_MS,
   COURIER_QUEUE_FULL_TEXT,
@@ -349,6 +349,13 @@ interface PrintConfig {
    * ESPELHA `averageTimes` de src/lib/desktop-print-config.ts.
    */
   averageTimes?: ReceiptAverageTimes | null;
+  /**
+   * IMPRESSORA SIMPLES (não aceita QR, negrito, letra grande nem modo gráfico): a comanda sai em
+   * TEXTO PURO. `true`/`false` = a opção da loja (painel ou este app); `undefined` = o servidor
+   * ainda não disse (transição: decide o driver, ver `./printer-driver.ts`).
+   * ESPELHA `simplePrinter` de src/lib/desktop-print-config.ts.
+   */
+  simplePrinter?: boolean;
 }
 
 /** Tempo médio em minutos; `null` = loja sem tempo cadastrado. ESPELHA o web. */
@@ -456,6 +463,8 @@ function normalizePrintConfig(value: any): PrintConfig {
     deliveryQr: raw.deliveryQr === true,
     // Tempos médios da loja (o heartbeat manda junto; não é configuração salva).
     averageTimes: readAverageTimes(raw.averageTimes),
+    // `true`/`false` só quando o servidor mandou; ausente = ainda não sei (decide o driver).
+    simplePrinter: raw.simplePrinter === true ? true : raw.simplePrinter === false ? false : undefined,
   };
 }
 
@@ -535,6 +544,31 @@ function savePanelDeliveryQr(storeId: string, enabled: boolean) {
     const key = `${PANEL_DELIVERY_QR_STORAGE_KEY}.${storeId}`;
     if (enabled) localStorage.setItem(key, 'on');
     else localStorage.removeItem(key);
+  } catch {
+    /* sem disco vale a resposta do heartbeat, que chega a cada 30s */
+  }
+}
+
+/**
+ * IMPRESSORA SIMPLES guardada em DISCO, pelo mesmo motivo do QR: ao abrir o app com pedidos na
+ * fila, a comanda da Cid Lanches sairia completa (lixo na Daruma) antes de o heartbeat responder.
+ * 'on' = simples, 'off' = completa, sem nada = ainda não sei (decide o driver, só na transição).
+ */
+const PANEL_SIMPLE_PRINTER_STORAGE_KEY = 'kyberfood.desktop.simplePrinter';
+
+function loadPanelSimplePrinter(storeId: string): boolean | undefined {
+  try {
+    const value = localStorage.getItem(`${PANEL_SIMPLE_PRINTER_STORAGE_KEY}.${storeId}`);
+    return value === 'on' ? true : value === 'off' ? false : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function savePanelSimplePrinter(storeId: string, simple: boolean | undefined) {
+  if (simple === undefined) return;
+  try {
+    localStorage.setItem(`${PANEL_SIMPLE_PRINTER_STORAGE_KEY}.${storeId}`, simple ? 'on' : 'off');
   } catch {
     /* sem disco vale a resposta do heartbeat, que chega a cada 30s */
   }
@@ -1249,9 +1283,9 @@ function sameJson(a: unknown, b: unknown): boolean {
 const browserFallbackOrderIds = new Set<string>();
 
 /**
- * DRIVER de cada impressora do Windows (`get_printer_driver` do Rust), por 5 min. É o que liga o
- * MODO SIMPLES automático (`./printer-driver.ts`): driver "Generic / Text Only" = comanda em
- * texto puro. `null` = não deu para ler, e a comanda sai como HOJE. Nunca rejeita.
+ * DRIVER de cada impressora do Windows (`get_printer_driver` do Rust), por 5 min. Vai no heartbeat
+ * (diagnóstico) e só decide o modo simples na TRANSIÇÃO, enquanto a opção da loja não chegou
+ * (`./printer-driver.ts`). `null` = não deu para ler. Nunca rejeita.
  */
 const PRINTER_DRIVER_CACHE_MS = 5 * 60_000;
 const printerDriverCache = new Map<string, { driver: string | null; at: number }>();
@@ -1272,9 +1306,13 @@ async function readPrinterDriver(printerName: string | null | undefined): Promis
   return driver;
 }
 
-/** A impressora está no driver Genérico / Somente Texto? Na dúvida, não (a comanda de hoje). */
-async function printerIsTextOnly(printerName: string | null | undefined): Promise<boolean> {
-  return isTextOnlyPrinterDriver(await readPrinterDriver(printerName));
+/**
+ * A comanda desta impressora vai em TEXTO PURO? A opção da loja (`simplePrinter`) manda; sem ela,
+ * o driver (transição). Ponto único: `decideSimplePrinter`.
+ */
+async function printerIsSimple(printerName: string | null | undefined, option: boolean | undefined): Promise<boolean> {
+  if (option === true || option === false) return option;
+  return decideSimplePrinter(option, await readPrinterDriver(printerName));
 }
 
 const DEFAULT_SETTINGS: Settings = {
@@ -1994,13 +2032,14 @@ function App() {
     let cancelled = false;
     let retryTimer: ReturnType<typeof setTimeout> | null = null;
 
-    // A impressora do CAIXA, o driver e o modo decidido (`printer-driver.ts`), para o servidor
-    // saber como cada loja imprime. Sem impressora escolhida, nada vai (o corpo de sempre).
+    // A impressora do CAIXA, o driver e o modo que vale agora (`printer-driver.ts`), para o
+    // servidor saber como cada loja imprime. Sem impressora escolhida, nada vai (o corpo de sempre).
     const heartbeatPrinterFields = async (): Promise<Record<string, string | null>> => {
       const printerName = settingsRef.current.selectedPrinter;
       if (!printerName) return {};
       const driver = await readPrinterDriver(printerName);
-      return { printer_name: printerName, printer_driver: driver, printer_mode: driver ? printerModeForDriver(driver) : null };
+      const simple = decideSimplePrinter(printConfigRef.current.simplePrinter, driver);
+      return { printer_name: printerName, printer_driver: driver, printer_mode: simple ? 'text_only' : 'escpos' };
     };
 
     const sendHeartbeat = async (attempt = 0) => {
@@ -2056,6 +2095,7 @@ function App() {
           savePanelAutoPrint(store.id, config.autoPrint);
           savePanelStations(store.id, config.stations);
           savePanelDeliveryQr(store.id, config.deliveryQr === true);
+          savePanelSimplePrinter(store.id, config.simplePrinter);
         }
         setAiServing(data?.ai_gate?.ai_serving !== false);
         setAiGateMode(typeof data?.ai_gate?.mode === 'string' ? data.ai_gate.mode : null);
@@ -2345,6 +2385,12 @@ function App() {
       printConfigRef.current = { ...printConfigRef.current, deliveryQr: deliveryQrSaved };
       setPrintConfig((prev) => ({ ...prev, deliveryQr: deliveryQrSaved }));
     }
+    // IMPRESSORA SIMPLES desta loja, também ANTES da primeira busca (ver loadPanelSimplePrinter).
+    const simplePrinterSaved = loadPanelSimplePrinter(store.id);
+    if (printConfigRef.current.simplePrinter !== simplePrinterSaved) {
+      printConfigRef.current = { ...printConfigRef.current, simplePrinter: simplePrinterSaved };
+      setPrintConfig((prev) => ({ ...prev, simplePrinter: simplePrinterSaved }));
+    }
     // O contador de vias só recomeça quando a LOJA muda. Rodar este efeito de novo para a
     // mesma loja (sessão renovada, relogin) não pode esquecer que a 1ª via já saiu: a
     // retentativa da 2ª mandaria a comanda inteira de novo para a cozinha.
@@ -2611,9 +2657,9 @@ function App() {
     try {
       // Sem avanço extra de linhas: o build_escpos do Rust já avança o papel e corta. O
       // pedido de origem foi justamente sobra de papel em branco.
-      // MODO SIMPLES (driver Genérico/Somente Texto): o texto do job já vem montado pelo painel
-      // (sem refazer a largura), mas sai sem nenhum comando ESC/GS.
-      const plain = await printerIsTextOnly(printerName);
+      // IMPRESSORA SIMPLES (`printerIsSimple`): o texto do job já vem montado pelo painel (sem
+      // refazer a largura), mas sai sem nenhum comando ESC/GS.
+      const plain = await printerIsSimple(printerName, printConfigRef.current.simplePrinter);
       await invoke('print_receipt', {
         printerName,
         content: String(claimed.content || ''),
@@ -2930,11 +2976,10 @@ function App() {
       // `deliveryQr: true` = o TESTE do QR pedido pelo painel ANTES de a chave estar ligada
       // ("em teste"): só esta impressão sai com o QR; a configuração da loja não muda.
       const baseCfg = options?.deliveryQr === true ? { ...printConfigRef.current, deliveryQr: true } : printConfigRef.current;
-      // MODO SIMPLES AUTOMÁTICO (`./printer-driver.ts`): impressora no driver "Generic / Text
-      // Only" recebe texto puro — sem gráfico (mesmo com `fontStyle: 'graphic'`), sem QR (o
-      // número sai como sem QR) e com 46 colunas no 80 mm. Outro driver ou leitura que falhou =
-      // a comanda de hoje, byte a byte.
-      const textOnly = await printerIsTextOnly(printerName);
+      // IMPRESSORA SIMPLES (opção da loja, `./printer-driver.ts`): texto puro — sem gráfico
+      // (mesmo com `fontStyle: 'graphic'`), sem QR (o número sai como sem QR) e com 46 colunas
+      // no 80 mm. Desligada = a comanda completa, byte a byte.
+      const textOnly = await printerIsSimple(printerName, baseCfg.simplePrinter);
       const cfg: PrintConfig = textOnly ? { ...baseCfg, fontStyle: 'printer', deliveryQr: false } : baseCfg;
       const receiptText = textOnly
         ? encodeReceiptText(layoutToLines(buildReceiptLayout(order, store!, cfg), textOnlyColumns(cfg.paperWidth), true)) + '\n\n\n'
@@ -3057,8 +3102,8 @@ function App() {
    * spooler recusar.
    */
   const sendLayoutToPrinter = async (printerName: string, blocks: ReceiptBlock[], cfg: PrintConfig) => {
-    // MODO SIMPLES (driver Genérico/Somente Texto, `./printer-driver.ts`): texto puro, 46 colunas.
-    if (await printerIsTextOnly(printerName)) {
+    // IMPRESSORA SIMPLES (opção da loja, `./printer-driver.ts`): texto puro, 46 colunas.
+    if (await printerIsSimple(printerName, cfg.simplePrinter)) {
       await invoke('print_receipt', {
         printerName,
         content: encodeReceiptText(layoutToLines(blocks, textOnlyColumns(cfg.paperWidth), true)) + '\n\n\n',
@@ -3391,9 +3436,12 @@ function App() {
     const testOrder = buildTestOrder(products, new Date());
     // UMA VIA e SILENCIOSO: quem aperta o botão quer uma folha na mão, e o resultado é escrito
     // aqui na tela — o banner global e a notificação do sistema são da comanda de VERDADE.
-    const ok = await printOrder(testOrder as unknown as Order, options?.deliveryQr === true
-      ? { copies: 1, silent: true, printerName, deliveryQr: true }
-      : { copies: 1, silent: true, printerName });
+    // O TESTE SAI SEMPRE COM O QR CODE (30/11/2026), com ou sem a chave do QR na loja: é pela
+    // FOTO dele que a implantação sabe se a impressora aceita QR, negrito e linhas, ou se precisa
+    // da opção "Impressora simples". Com a opção ligada o QR não sai (é o que ela imprimiria).
+    void options;
+    const simple = await printerIsSimple(printerName, printConfigRef.current.simplePrinter);
+    const ok = await printOrder(testOrder as unknown as Order, { copies: 1, silent: true, printerName, deliveryQr: true });
     if (!ok) {
       return {
         ok: false,
@@ -3403,7 +3451,9 @@ function App() {
     const nomes = testOrder.items.map((item) => item.product_name).join(', ');
     return {
       ok: true,
-      message: `Comanda de teste enviada para "${printerName}". Confira no papel: pedido #${testOrder.order_number}, ${nomes}. Ela sai marcada como TESTE — não produza.`,
+      message: simple
+        ? `Comanda de teste enviada para "${printerName}" no modo IMPRESSORA SIMPLES (só texto, sem QR Code). Confira no papel: pedido #${testOrder.order_number}, ${nomes}. Ela sai marcada como TESTE — não produza.`
+        : `Comanda de teste enviada para "${printerName}". Confira no papel: pedido #${testOrder.order_number}, ${nomes}, com o QR Code no fim. Tire uma FOTO e mande para a equipe KyberFood. Se o QR Code ou o negrito saíram como símbolos estranhos, ligue "Impressora simples" abaixo. Ela sai marcada como TESTE — não produza.`,
     };
   };
 
@@ -3457,6 +3507,37 @@ function App() {
   useEffect(() => { markReceiptPrintedRef.current = markReceiptPrinted; });
   useEffect(() => { reprintReceiptRef.current = reprintReceipt; });
   useEffect(() => { deliveryQrTestPrintRef.current = printTestReceipt; });
+
+  /**
+   * IMPRESSORA SIMPLES — a chave da tela Configurações. Grava a opção DA LOJA no servidor (a mesma
+   * do painel, `desktop_print_config.simplePrinter`) e só então vale aqui e no disco. Falhou =
+   * nada muda e a tela diz por quê (leitura/escrita que falhou nunca vira "ok").
+   */
+  const setSimplePrinterOption = async (simple: boolean): Promise<{ ok: boolean; message: string }> => {
+    if (!store) return { ok: false, message: 'Nenhuma loja carregada — faça login novamente.' };
+    try {
+      const res = await httpJson<{ simplePrinter?: boolean; error?: string }>(
+        `${apiUrl}/api/desktop/print-config/simple-printer`,
+        { method: 'POST', headers: { 'Content-Type': 'application/json', ...(await getAuthHeaders()) }, body: { simplePrinter: simple } },
+      );
+      if (res.status === 401) void reloginRef.current();
+      if (!res.ok || res.data?.simplePrinter !== simple) {
+        return { ok: false, message: res.data?.error || 'Não consegui salvar. Confira a internet e tente de novo.' };
+      }
+    } catch (err) {
+      console.warn('Falha ao salvar a impressora simples:', err);
+      return { ok: false, message: 'Não consegui salvar. Confira a internet e tente de novo.' };
+    }
+    printConfigRef.current = { ...printConfigRef.current, simplePrinter: simple };
+    setPrintConfig((prev) => ({ ...prev, simplePrinter: simple }));
+    savePanelSimplePrinter(store.id, simple);
+    return {
+      ok: true,
+      message: simple
+        ? 'Pronto: as comandas agora saem só em texto, sem QR Code, negrito nem letra grande. Imprima o teste de novo para conferir.'
+        : 'Pronto: as comandas voltam a sair completas, com QR Code, negrito e letra grande. Imprima o teste de novo para conferir.',
+    };
+  };
 
   // Aplica a mudança de status localmente (otimista), movendo o pedido entre as
   // listas na hora. O realtime confirma/reconcilia em seguida. Lê o estado atual
@@ -4453,6 +4534,8 @@ function App() {
           onLogout={() => setConfirmLogout(true)}
           onTestPrint={printTestReceipt}
           onTestStation={printStationTest}
+          simplePrinter={printConfig.simplePrinter === true}
+          onSetSimplePrinter={setSimplePrinterOption}
         />
       )}
 
@@ -5026,6 +5109,8 @@ function SettingsModal({
   onTestPrint,
   printStations,
   onTestStation,
+  simplePrinter,
+  onSetSimplePrinter,
 }: {
   settings: Settings;
   store: Store;
@@ -5040,8 +5125,25 @@ function SettingsModal({
   printStations: PrintStation[];
   /** Imprime o teste de UMA impressora de setor. Ver `printStationTest`. */
   onTestStation: (station: PrintStation, printerName: string) => Promise<{ ok: boolean; message: string }>;
+  /** A opção "Impressora simples" da loja está ligada? Ver `setSimplePrinterOption`. */
+  simplePrinter: boolean;
+  /** Liga/desliga a impressora simples NO SERVIDOR e devolve o que mostrar na tela. */
+  onSetSimplePrinter: (simple: boolean) => Promise<{ ok: boolean; message: string }>;
 }) {
   const [localSettings, setLocalSettings] = useState(settings);
+  // A chave "Impressora simples" grava na hora (é da loja, não deste formulário).
+  const [savingSimple, setSavingSimple] = useState(false);
+  const [simpleResult, setSimpleResult] = useState<{ ok: boolean; message: string } | null>(null);
+  const toggleSimplePrinter = async () => {
+    if (savingSimple) return;
+    setSavingSimple(true);
+    setSimpleResult(null);
+    try {
+      setSimpleResult(await onSetSimplePrinter(!simplePrinter));
+    } finally {
+      setSavingSimple(false);
+    }
+  };
   const [systemPrinters, setSystemPrinters] = useState<{name: string, is_default: boolean}[]>([]);
   const [loadingPrinters, setLoadingPrinters] = useState(false);
   // Estado do TESTE, separado do carregamento da lista de impressoras. Eram um só: o botão
@@ -5288,7 +5390,7 @@ function SettingsModal({
             </button>
             <p className="text-xs text-gray-400 mt-2">
               Sai um <span className="text-gray-300 font-medium">pedido de mentira</span> com produtos do
-              seu cardápio, para você conferir no papel se a comanda está do jeito que precisa.
+              seu cardápio e o QR Code no fim, para você conferir no papel se a comanda está do jeito que precisa.
               Ela vem marcada como <span className="text-gray-300 font-medium">TESTE</span> — não produza.
             </p>
 
@@ -5308,6 +5410,48 @@ function SettingsModal({
                   <AlertTriangle className="w-5 h-5 flex-shrink-0 mt-0.5" />
                 )}
                 <span>{testResult.message}</span>
+              </div>
+            )}
+
+            {/* IMPRESSORA SIMPLES: nasce DESLIGADA (toda impressora aceita QR, negrito e linhas).
+                Liga só quem viu o teste sair com sujeira no lugar do QR ou do negrito. */}
+            <button
+              type="button"
+              onClick={() => void toggleSimplePrinter()}
+              disabled={savingSimple}
+              aria-pressed={simplePrinter}
+              className="w-full mt-4 flex items-center justify-between gap-3 text-left disabled:opacity-60"
+            >
+              <span>
+                <span className="block text-sm text-gray-200 font-medium">Impressora simples (não aceita QR Code, negrito e linhas)</span>
+                <span className="block text-xs text-gray-400 mt-0.5">
+                  {simplePrinter
+                    ? 'Ligado: a comanda sai só em texto, sem QR Code, negrito, letra grande nem corte do papel.'
+                    : 'Deixe desligado. Só ligue se a comanda de teste saiu com símbolos estranhos no lugar do QR Code ou do negrito.'}
+                </span>
+              </span>
+              <span className={`w-11 h-6 rounded-full transition-colors relative shrink-0 ${simplePrinter ? 'bg-orange-600' : 'bg-gray-600'}`}>
+                {savingSimple ? (
+                  <Loader2 className="w-4 h-4 animate-spin absolute top-1 left-3.5 text-white" />
+                ) : (
+                  <span className={`w-5 h-5 bg-white rounded-full absolute top-0.5 transition-transform ${simplePrinter ? 'translate-x-5' : 'translate-x-0.5'}`} />
+                )}
+              </span>
+            </button>
+            {simpleResult && (
+              <div
+                className={`mt-2 flex items-start gap-2 rounded-lg border px-3 py-2 text-sm ${
+                  simpleResult.ok
+                    ? 'border-green-600/50 bg-green-900/30 text-green-200'
+                    : 'border-red-600/50 bg-red-900/30 text-red-200'
+                }`}
+              >
+                {simpleResult.ok ? (
+                  <CheckCircle2 className="w-5 h-5 flex-shrink-0 mt-0.5" />
+                ) : (
+                  <AlertTriangle className="w-5 h-5 flex-shrink-0 mt-0.5" />
+                )}
+                <span>{simpleResult.message}</span>
               </div>
             )}
           </div>
