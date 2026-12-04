@@ -37,9 +37,15 @@ const BIG_SCALE: f32 = 1.45;
 const LINE_HEIGHT: f32 = 1.22;
 /// Um nível de recuo (complementos e observações de item), em pontos.
 const INDENT_PX: f32 = 18.0;
-/// Linhas de imagem por comando `GS v 0`: bandas pequenas cabem na memória de qualquer
-/// impressora (é o mesmo fatiamento que o python-escpos usa).
-const RASTER_BAND_ROWS: usize = 256;
+/// Linhas de imagem por comando `GS v 0`: 24 linhas (1.152 bytes no 58 mm, 1.728 no 80 mm), a
+/// faixa que os SDKs das térmicas baratas usam por caberem na memória de entrada delas.
+///
+/// POR QUE NÃO 256 (Nete Burguer, 02/12/2026, 58 mm no driver genérico): a faixa de 256 linhas
+/// (12 KB) não cabia no buffer da impressora; ela parou no meio da faixa e ~11 linhas da imagem
+/// (o alto do item "1x BIFE ACEBOLADO") ficaram presas e só saíram no FIM da comanda, depois do
+/// rodapé — a cozinha viu o item cortado ao meio. O documento desenhado estava certo; o erro era
+/// o tamanho do pedaço. A trava é `comanda_alta_sai_em_faixas_de_24_linhas_sem_perder_linha`.
+const RASTER_BAND_ROWS: usize = 24;
 /// Limiar de tinta: acima disso o pixel do anti-aliasing vira ponto impresso.
 const INK_THRESHOLD: u8 = 110;
 
@@ -916,6 +922,87 @@ mod tests {
         assert_eq!(&bytes[bytes.len() - 4..], &[0x1D, 0x56, 0x42, 0x00]);
     }
 
+    /// As alturas das faixas `GS v 0` seguidas no começo de `bytes` (para no 1º byte que não abre
+    /// faixa). Confere que toda faixa tem a largura `bytes_per_row` e os dados completos.
+    fn faixas(bytes: &[u8], bytes_per_row: usize) -> Vec<usize> {
+        let mut alturas = Vec::new();
+        let mut i = 0;
+        while bytes.len() >= i + 8 && bytes[i..i + 4] == [0x1D, 0x76, 0x30, 0x00] {
+            let largura = bytes[i + 4] as usize + ((bytes[i + 5] as usize) << 8);
+            let altura = bytes[i + 6] as usize + ((bytes[i + 7] as usize) << 8);
+            assert_eq!(largura, bytes_per_row, "faixa {} com largura errada", alturas.len());
+            assert!(bytes.len() >= i + 8 + altura * largura, "faixa {} sem os dados completos", alturas.len());
+            alturas.push(altura);
+            i += 8 + altura * largura;
+        }
+        alturas
+    }
+
+    /// REGRESSÃO (Nete Burguer, 02/12/2026, 58 mm no driver genérico, letra pequena): a comanda
+    /// do pedido #7646 ia em faixas de 256 linhas (12 KB cada). A impressora parou no meio da
+    /// 2ª faixa e o alto da linha "1x BIFE ACEBOLADO  R$ 25,00" só saiu no FIM do papel, depois
+    /// do rodapé; no lugar do item ficou só o pé das letras. Reimprimir dava o mesmo defeito.
+    /// Faixa de 24 linhas cabe na memória de entrada de qualquer térmica. E nenhuma linha do
+    /// desenho some nem muda de lugar: as faixas, emendadas, são a imagem inteira, em ordem.
+    #[test]
+    fn comanda_alta_sai_em_faixas_de_24_linhas_sem_perder_linha() {
+        let json = serde_json::json!({ "blocks": [
+            { "kind": "text", "text": "NETE BURGUER E PIZZARIA", "align": "center", "strong": true },
+            { "kind": "rule", "double": true },
+            { "kind": "text", "text": "*** ENTREGA ***", "align": "center", "strong": true, "big": true },
+            { "kind": "text", "text": "PREVISAO DE ENTREGA: 12:39", "align": "center", "strong": true, "big": true },
+            { "kind": "rule", "double": true },
+            { "kind": "row", "left": "PEDIDO #7646", "right": "02/12/2026 11:54", "strong": true },
+            { "kind": "rule" },
+            { "kind": "text", "text": "CLIENTE: Cliente Teste" },
+            { "kind": "text", "text": "FONE: (91) 90000-0000" },
+            { "kind": "text", "text": "END: Rua Teste" },
+            { "kind": "text", "text": "BAIRRO: Centro" },
+            { "kind": "rule" },
+            { "kind": "text", "text": "ITENS:" },
+            { "kind": "row", "left": "2x CARNE ASSADA DE PANELA", "right": "R$ 46,00", "strong": true },
+            { "kind": "space" },
+            { "kind": "row", "left": "1x BIFE ACEBOLADO (ALCATRA)", "right": "R$ 25,00", "strong": true },
+            { "kind": "space" },
+            { "kind": "row", "left": "1x COCA-COLA 600 ML", "right": "R$ 7,00", "strong": true },
+            { "kind": "rule" },
+            { "kind": "row", "left": "Subtotal", "right": "R$ 78,00" },
+            { "kind": "row", "left": "Entrega", "right": "R$ 4,00" },
+            { "kind": "text", "text": "TOTAL: R$ 82,00", "align": "right", "strong": true, "big": true },
+            { "kind": "rule", "double": true },
+            { "kind": "text", "text": "PAGAMENTO: Dinheiro", "strong": true },
+            { "kind": "text", "text": "STATUS: PENDENTE" },
+            { "kind": "rule", "double": true },
+            { "kind": "text", "text": "OBRIGADO E BOM APETITE!", "align": "center" },
+        ]})
+        .to_string();
+        for (cols, font_pt) in [(32i32, 7.0), (48, 9.0), (48, 16.0)] {
+            let layout: Layout = serde_json::from_str(&json).unwrap();
+            let (bytes_per_row, rows) = render_layout(&layout, cols, font_pt).unwrap().packed_rows();
+            // A comanda do pedido é bem mais alta que uma faixa: o teste mede o fatiamento.
+            assert!(rows.len() > 10 * RASTER_BAND_ROWS, "{cols} col: {} linhas", rows.len());
+
+            let bytes = build_escpos_graphic(&json, cols, font_pt).unwrap();
+            assert_eq!(&bytes[0..5], &[0x1B, 0x40, 0x1B, 0x61, 0x00]);
+            let alturas = faixas(&bytes[5..], bytes_per_row);
+            assert!(alturas.iter().all(|&h| (1..=24).contains(&h)), "{cols} col: faixa maior que 24 linhas: {alturas:?}");
+            // Faixa de até 1.728 bytes (80 mm): cabe na memória de entrada da térmica mais simples.
+            assert!(alturas.iter().all(|&h| h * bytes_per_row <= 1728));
+            assert_eq!(alturas.iter().sum::<usize>(), rows.len());
+
+            // Emendando os dados das faixas sai a imagem INTEIRA, linha a linha, na ordem.
+            let mut emendado = Vec::new();
+            let mut i = 5;
+            for h in &alturas {
+                emendado.extend_from_slice(&bytes[i + 8..i + 8 + h * bytes_per_row]);
+                i += 8 + h * bytes_per_row;
+            }
+            assert_eq!(emendado, rows.concat());
+            // Depois da última faixa, só o avanço e o corte de sempre.
+            assert_eq!(&bytes[i..], &ESCPOS_FEED_AND_CUT);
+        }
+    }
+
     // ------------------------------------------------------- QR do entregador na comanda
 
     /// FNV-1a de 32 bits: o MESMO cálculo está em `android-app-escpos.test.ts`, que confere o
@@ -993,13 +1080,11 @@ mod tests {
             assert_eq!(&bytes[0..3], &[0x1B, 0x61, 0x00]);
             assert_eq!(&bytes[3..7], &[0x1D, 0x76, 0x30, 0x00]);
             assert_eq!(bytes[7] as usize + ((bytes[8] as usize) << 8), width / 8);
-            // 268 linhas: duas bandas `GS v 0` (256 + 12), como qualquer imagem alta.
+            // 268 linhas: 11 faixas `GS v 0` de 24 + uma de 4, como qualquer imagem alta.
             assert_eq!(altura, 268);
             assert_eq!(bytes[9] as usize + ((bytes[10] as usize) << 8), RASTER_BAND_ROWS);
-            let segunda = 3 + 8 + RASTER_BAND_ROWS * (width / 8);
-            assert_eq!(&bytes[segunda..segunda + 4], &[0x1D, 0x76, 0x30, 0x00]);
-            assert_eq!(bytes[segunda + 6] as usize + ((bytes[segunda + 7] as usize) << 8), altura - RASTER_BAND_ROWS);
-            assert_eq!(bytes.len(), 3 + 2 * 8 + altura * (width / 8));
+            assert_eq!(faixas(&bytes[3..], width / 8), [vec![24; 11], vec![4]].concat());
+            assert_eq!(bytes.len(), 3 + 12 * 8 + altura * (width / 8));
             // Nada de ESC @ (apagaria o estado do texto) nem de corte (o corte é UM, no fim).
             assert!(!bytes.windows(2).any(|w| w == [0x1B, 0x40]));
             assert!(!bytes.windows(3).any(|w| w == [0x1D, 0x56, 0x42]));
@@ -1022,8 +1107,8 @@ mod tests {
         assert_eq!((v48.len(), fnv1a(&v48)), (VETOR_48.0, VETOR_48.1), "48 colunas: {} {:#010x}", v48.len(), fnv1a(&v48));
     }
 
-    const VETOR_32: (usize, u32) = (11339, 0x5d40_bc98);
-    const VETOR_48: (usize, u32) = (17003, 0x2c8d_75a0);
+    const VETOR_32: (usize, u32) = (11411, 0xc5eb_d6f3);
+    const VETOR_48: (usize, u32) = (17075, 0xb405_bf33);
 
     #[test]
     fn qr_grande_da_comanda_tem_modulo_de_8_e_o_do_cupom_continua_ate_5() {

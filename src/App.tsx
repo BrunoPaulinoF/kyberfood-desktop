@@ -624,6 +624,10 @@ export interface Order {
     auto_print?: boolean | null;
     /** ACRÉSCIMO de um pedido já impresso: o pedido ORIGINAL (ver print-stations.ts). */
     addon_of?: { order_id?: string | null; order_number?: string | null } | null;
+    /** PIX (chave) que esperou o comprovante: aceito = comanda PAGA (isReceiptPaymentPaid). */
+    pix_key_proof?: { required?: boolean; status?: string | null; expected_amount?: number | null } | null;
+    /** COMANDA QUE ESPERA: até quando a comanda automática (e o som) segura (ver isOrderPrintHeld). */
+    print_hold_until?: string | null;
   } | null;
 }
 
@@ -692,6 +696,25 @@ const PICKUP_PAYMENT_UNDECIDED_RECEIPT_LABEL = 'A COMBINAR NA RETIRADA';
 function isPickupPaymentUndecided(order: Order): boolean {
   return order.metadata?.pickup_payment_undecided === true
     && String(order.metadata?.order_type || '').trim().toLowerCase() === 'pickup';
+}
+// A comanda diz PAGO? ESPELHO de isReceiptPaymentPaid (src/lib/desktop-print-config.ts) e de
+// isOrderPaidByPixKeyProof (src/lib/pix-key-proof.ts) no app web — mudou lá, muda aqui.
+// Pago é o `paid` explícito OU o PIX (chave) cujo comprovante foi ACEITO cobrindo o pedido
+// inteiro: a loja que só confirma depois do comprovante recebia "STATUS: PENDENTE" num pedido
+// já pago, e o entregador lia que tinha que cobrar. Comprovante que cobre só uma parte (PIX na
+// chave + dinheiro na entrega) continua pendente. Na dúvida, não diz pago.
+function isReceiptPaymentPaid(order: Pick<Order, 'payment_status' | 'payment_method' | 'total' | 'metadata'>): boolean {
+  if (order.payment_status === 'paid') return true;
+  if ((order.payment_method || '').toLowerCase() !== 'pix_key') return false;
+  const proof = order.metadata?.pix_key_proof;
+  if (!proof || proof.required !== true || proof.status !== 'accepted') return false;
+  const covered = proof.expected_amount;
+  if (typeof covered !== 'number' || !Number.isFinite(covered) || covered <= 0) return false;
+  const rawTotal: unknown = order.total;
+  if (typeof rawTotal !== 'number' && typeof rawTotal !== 'string') return false;
+  const total = Number(rawTotal);
+  if (!Number.isFinite(total) || total <= 0) return false;
+  return Math.round(covered * 100) / 100 + 0.009 >= Math.round(total * 100) / 100;
 }
 function formatOrderPayments(order: Order): string {
   if (isPickupPaymentUndecided(order)) return PICKUP_PAYMENT_UNDECIDED_RECEIPT_LABEL;
@@ -1007,7 +1030,40 @@ function receiptReferenceTime(order: Order): number | null {
   return Number.isFinite(stamp) ? stamp : null;
 }
 
-type ReceiptQueueVerdict = 'print' | 'already_printed' | 'not_printable' | 'before_queue' | 'too_old' | 'screen_only';
+type ReceiptQueueVerdict = 'print' | 'already_printed' | 'not_printable' | 'before_queue' | 'too_old' | 'screen_only' | 'hold';
+
+/**
+ * COMANDA QUE ESPERA (loja com o acréscimo ao pedido e "esperar e depois imprimir"): o servidor
+ * carimba `metadata.print_hold_until` na criação, e a comanda automática — e o som de pedido
+ * novo — só saem depois desse horário, para o que o cliente acrescentar logo depois sair junto.
+ * ESPELHA src/lib/order-print-hold.ts (readOrderPrintHoldUntil, isOrderPrintHeld e
+ * ORDER_PRINT_HOLD_SANITY_MS). `serverNow` é a hora do SERVIDOR estimada por este computador;
+ * espera mais longa que o teto (10 min + 1 de folga) é relógio errado ou marca estranha: imprime.
+ */
+const ORDER_PRINT_HOLD_SANITY_MS = (10 + 1) * 60 * 1000;
+
+function orderPrintHoldUntil(order: Pick<Order, 'metadata'>): number | null {
+  const raw = order.metadata?.print_hold_until;
+  if (typeof raw !== 'string' || !raw) return null;
+  const ms = Date.parse(raw);
+  return Number.isFinite(ms) ? ms : null;
+}
+
+function isOrderPrintHeld(order: Pick<Order, 'metadata'>, serverNow: number): boolean {
+  const until = orderPrintHoldUntil(order);
+  if (until === null || !Number.isFinite(serverNow)) return false;
+  const remaining = until - serverNow;
+  return remaining > 0 && remaining <= ORDER_PRINT_HOLD_SANITY_MS;
+}
+
+/**
+ * A comanda automática ainda é DEVIDA (agora ou depois da espera)? ESPELHA isReceiptOwed de
+ * src/lib/order-receipt-queue.ts: a reimpressão pedida pelo painel durante a espera conta como A
+ * comanda do pedido (sai com as vias e a automática não repete).
+ */
+function isReceiptOwed(verdict: ReceiptQueueVerdict): boolean {
+  return verdict === 'print' || verdict === 'hold';
+}
 
 /**
  * Pedido do salão que a loja mandou SÓ para a tela da cozinha (`metadata.auto_print === false`,
@@ -1020,7 +1076,7 @@ function orderAutoPrintOff(order: Pick<Order, 'metadata'>): boolean {
 
 function classifyReceiptPrint(
   order: Order,
-  opts: { printedLocally: boolean; queueSince: number; now: number },
+  opts: { printedLocally: boolean; queueSince: number; now: number; serverNow?: number },
 ): ReceiptQueueVerdict {
   if (!['confirmed', 'preparing', 'delivering'].includes(order.status)) return 'not_printable';
   if (opts.printedLocally) return 'already_printed';
@@ -1033,6 +1089,8 @@ function classifyReceiptPrint(
   if (reference === null) return 'before_queue';
   if (reference < opts.queueSince) return 'before_queue';
   if (opts.now - reference > RECEIPT_QUEUE_MAX_AGE_MS) return 'too_old';
+  // COMANDA QUE ESPERA: comparada com a hora do SERVIDOR (estimada); sem ela, a deste computador.
+  if (isOrderPrintHeld(order, opts.serverNow ?? opts.now)) return 'hold';
   return 'print';
 }
 
@@ -1810,6 +1868,11 @@ function App() {
   // `performance.now()` do mesmo instante (`fiscalClockAnchor`). A idade do job é contada por
   // ela e pelo relógio monotônico, nunca pelo relógio cru do PC; `null` sem medida confiável.
   const fiscalClockRef = useRef<FiscalServerClock | null>(null);
+  // A MESMA âncora estima a hora do servidor para a COMANDA QUE ESPERA (`print_hold_until`).
+  // Sem medida confiável, o relógio deste computador (o motor ignora espera absurda).
+  const serverNowEstimateRef = useRef<() => number>(
+    () => fiscalServerNowMs(fiscalClockRef.current, performance.now()) ?? Date.now(),
+  );
   const checkClock = useCallback(async () => {
     try {
       const sentAtMs = Date.now();
@@ -2168,6 +2231,16 @@ function App() {
     // polling ou o realtime reprocessam e a comanda sai (com som) no momento certo.
     if (isAwaitingOnlinePixPayment(order)) return;
 
+    // COMANDA QUE ESPERA (`metadata.print_hold_until`): a loja escolheu esperar alguns minutos
+    // antes de imprimir, para o que o cliente acrescentar logo depois sair junto. Segura o som +
+    // a impressão como o PIX acima, sem marcar nada: o polling (10s) passa o pedido por aqui de
+    // novo e, vencida a espera, ele toca e imprime. Comparado com a hora do SERVIDOR.
+    if (
+      ['confirmed', 'preparing', 'delivering'].includes(order.status)
+      && !printedOrderIdsRef.current.has(order.id)
+      && isOrderPrintHeld(order, serverNowEstimateRef.current())
+    ) return;
+
     // ALERTA: som + notificação uma vez por pedido, no primeiro avistamento
     // (inclusive em 'ai_attention', para o balcão saber que chegou pedido a aprovar).
     const firstSighting = !seenOrderIdsRef.current.has(order.id);
@@ -2204,6 +2277,7 @@ function App() {
       printedLocally: printedOrderIdsRef.current.has(order.id),
       queueSince: receiptQueueRef.current.since,
       now: Date.now(),
+      serverNow: serverNowEstimateRef.current(),
     });
 
     // IMPRESSÃO DESLIGADA PELO PAINEL: a comanda desta loja sai por OUTRO sistema (PDV,
@@ -3344,12 +3418,15 @@ function App() {
      * mesma guarda de PIX de `processIncomingOrder`: duas leituras diferentes fariam a
      * marcação e a impressão discordarem.
      */
+    // A comanda ESPERANDO (`print_hold_until`) também é pendente: o lojista pediu antes da hora,
+    // ela sai com as vias e a automática não repete.
     const pendente = !isAwaitingOnlinePixPayment(order)
-      && classifyReceiptPrint(order, {
+      && isReceiptOwed(classifyReceiptPrint(order, {
         printedLocally: printedOrderIdsRef.current.has(order.id),
         queueSince: receiptQueueRef.current.since,
         now: Date.now(),
-      }) === 'print';
+        serverNow: serverNowEstimateRef.current(),
+      }));
 
     // Uma comanda de cada vez, o MESMO conjunto que a impressão automática usa: sem isso,
     // o clique do lojista e o tick do polling (10s) imprimem o mesmo pedido em paralelo —
@@ -4960,10 +5037,11 @@ function OrderDetails({
                     Sabores de pizza ganham a fração correspondente (1/2, 1/3...). */}
                 {(() => {
                   const flavorCount = countFlavors(item.complements);
+                  const priceParts = splitItemAddonPrices({ complements: item.complements, quantity: item.quantity, subtotal: item.subtotal, isGift: item.is_gift });
                   return (item.complements || []).map((comp, compIndex) => {
                     const compName = String(comp?.name || '').trim();
                     if (!compName) return null;
-                    const compPrice = Number(comp?.price) || 0;
+                    const compPrice = priceParts ? (priceParts.addonTotals[compIndex] ?? 0) : (Number(comp?.price) || 0);
                     return (
                       <p key={compIndex} className="text-sm text-gray-300">
                         {isFlavorComplement(comp) ? '- ' : '+ '}{flavorFractionPrefix(comp, flavorCount)}{compName}{!isFlavorComplement(comp) && compPrice > 0 ? ` (${formatReceiptMoney(compPrice)})` : ''}
@@ -4976,7 +5054,7 @@ function OrderDetails({
                   <p className="text-base font-bold text-amber-300">&gt;&gt; OBS: {item.notes}</p>
                 )}
               </div>
-              <p className="text-green-400">{item.is_gift ? 'BRINDE' : formatReceiptMoney(item.subtotal)}</p>
+              <p className="text-green-400">{item.is_gift ? 'BRINDE' : formatReceiptMoney(splitItemAddonPrices({ complements: item.complements, quantity: item.quantity, subtotal: item.subtotal, isGift: item.is_gift })?.base ?? item.subtotal)}</p>
             </div>
           ))}
         </div>
@@ -5012,11 +5090,11 @@ function OrderDetails({
         <div className="flex justify-between items-center">
           <span className="uppercase">{formatOrderPayments(order)}</span>
           <span className={`px-2 py-1 rounded text-sm ${
-            order.payment_status === 'paid' 
+            isReceiptPaymentPaid(order)
               ? 'bg-green-900 text-green-300' 
               : 'bg-yellow-900 text-yellow-300'
           }`}>
-            {order.payment_status === 'paid' ? 'Pago ✓' : 'Pendente'}
+            {isReceiptPaymentPaid(order) ? 'Pago ✓' : 'Pendente'}
           </span>
         </div>
         {/* Troco a devolver: quem olha o pedido na tela precisa do mesmo número que sai no
@@ -5693,6 +5771,41 @@ function isFlavorComplement(comp?: { groupName?: string | null } | null): boolea
   return String(comp?.groupName || '').toLowerCase().includes('sabor');
 }
 
+// PREÇO DO ITEM SEPARADO DO PREÇO DOS ADICIONAIS. ESPELHA splitItemAddonPrices de
+// src/lib/order-item-price-parts.ts no app web (projetos separados, não há import entre eles).
+// O subtotal do item já inclui a borda/extra; mostrar o valor CHEIO no produto e a borda
+// logo abaixo fazia o lojista achar que a borda não tinha sido somada. Com a divisão, os
+// números da direita somam o subtotal. `null` = desenha o jeito de sempre.
+function splitItemAddonPrices(input: {
+  complements?: Array<{ name?: string | null; price?: number | string | null; groupName?: string | null; group_name?: string | null; purpose?: string | null }> | null;
+  quantity?: number | string | null;
+  subtotal?: number | string | null;
+  isGift?: boolean | null;
+}): { base: number; addonTotals: Array<number | null> } | null {
+  if (input.isGift === true) return null;
+  const complements = Array.isArray(input.complements) ? input.complements : [];
+  if (!complements.length) return null;
+  if (input.subtotal === null || input.subtotal === undefined || input.subtotal === '') return null;
+  const subtotal = Number(input.subtotal);
+  const quantity = Number(input.quantity ?? 1);
+  if (!Number.isFinite(subtotal) || !Number.isFinite(quantity) || quantity <= 0) return null;
+  let addonCents = 0;
+  const addonTotals = complements.map((comp) => {
+    if (!comp || !String(comp.name ?? '').trim()) return null;
+    const group = String(comp.groupName ?? comp.group_name ?? '').toLowerCase();
+    if (group.includes('sabor') || comp.purpose === 'pizza_flavor') return null;
+    const price = Number(comp.price);
+    if (!Number.isFinite(price) || price <= 0) return null;
+    const totalCents = Math.round(price * quantity * 100);
+    addonCents += totalCents;
+    return totalCents / 100;
+  });
+  if (addonCents <= 0) return null;
+  const baseCents = Math.round(subtotal * 100) - addonCents;
+  if (baseCents < 0) return null;
+  return { base: baseCents / 100, addonTotals };
+}
+
 // Conta quantos sabores o item tem, para calcular a fração (1/N) de cada um.
 function countFlavors(complements?: Array<{ groupName?: string | null }> | null): number {
   return (complements || []).filter(isFlavorComplement).length;
@@ -5946,14 +6059,16 @@ function buildReceiptBodyLayout(order: Order, store: Store, config: PrintConfig)
     const size = receiptSizeLabel(item.size_name);
     const itemLine = `${item.quantity}x ${String(item.product_name || '').toUpperCase()}${size ? ` (${size})` : ''}`;
     // CORTESIA sai com o rótulo, nunca com "R$ 0,00".
-    row({ left: itemLine, right: item.is_gift ? GIFT_RECEIPT_LABEL : money(item.subtotal), strong: true });
+    // PREÇO SEPARADO: produto com o preço DELE e cada adicional com o seu (somam o subtotal).
+    const priceParts = splitItemAddonPrices({ complements: item.complements, quantity: item.quantity, subtotal: item.subtotal, isGift: item.is_gift });
+    row({ left: itemLine, right: item.is_gift ? GIFT_RECEIPT_LABEL : money(priceParts ? priceParts.base : item.subtotal), strong: true });
     // Sabor de pizza sai com a fração (1/2, 1/3...) e SEM preço — o valor já está no item.
     // Adicional pago (borda, extra) mantém o valor.
     const flavorCount = countFlavors(item.complements);
-    (item.complements || []).forEach((comp) => {
+    (item.complements || []).forEach((comp, compIndex) => {
       const compName = String(comp?.name || '').trim().toUpperCase();
       if (!compName) return;
-      const compPrice = Number(comp?.price) || 0;
+      const compPrice = priceParts ? (priceParts.addonTotals[compIndex] ?? 0) : (Number(comp?.price) || 0);
       if (isFlavorComplement(comp)) {
         text({ text: `- ${flavorFractionPrefix(comp, flavorCount)}${compName}`, indent: 1 });
       } else if (compPrice > 0) {
@@ -5995,7 +6110,7 @@ function buildReceiptBodyLayout(order: Order, store: Store, config: PrintConfig)
     // monta a sacola fazer de cabeça.
     const change = resolveOrderChange(order);
     if (change) text({ text: `${CHANGE_RECEIPT_LABEL} ${money(change.changeDue)} ***`, strong: true });
-    text({ text: `STATUS: ${order.payment_status === 'paid' ? 'PAGO' : 'PENDENTE'}` });
+    text({ text: `STATUS: ${isReceiptPaymentPaid(order) ? 'PAGO' : 'PENDENTE'}` });
   }
 
   if (config.footerText.trim()) {
@@ -6163,14 +6278,16 @@ function generateReceiptHtml(
   order.items?.forEach(item => {
     const size = receiptSizeLabel(item.size_name);
     const sizeText = size ? ` (${size})` : '';
-    const priceText = item.is_gift ? GIFT_RECEIPT_LABEL : formatReceiptMoney(item.subtotal);
+    // PREÇO SEPARADO: produto com o preço DELE e cada adicional com o seu (somam o subtotal).
+    const priceParts = splitItemAddonPrices({ complements: item.complements, quantity: item.quantity, subtotal: item.subtotal, isGift: item.is_gift });
+    const priceText = item.is_gift ? GIFT_RECEIPT_LABEL : formatReceiptMoney(priceParts ? priceParts.base : item.subtotal);
     lines.push(`<div><strong>${item.quantity}x ${escapeHtml(`${String(item.product_name || '').toUpperCase()}${sizeText}`)}</strong> - ${escapeHtml(priceText)}</div>`);
     // Sabor de pizza com a fração (1/2, 1/3...) e SEM preço; adicional pago com o valor.
     const flavorCount = countFlavors(item.complements);
-    (item.complements || []).forEach((comp) => {
+    (item.complements || []).forEach((comp, compIndex) => {
       const compName = String(comp?.name || '').trim().toUpperCase();
       if (!compName) return;
-      const compPrice = Number(comp?.price) || 0;
+      const compPrice = priceParts ? (priceParts.addonTotals[compIndex] ?? 0) : (Number(comp?.price) || 0);
       const label = `${flavorFractionPrefix(comp, flavorCount)}${compName}`;
       const compText = isFlavorComplement(comp)
         ? `- ${label}`
@@ -6198,7 +6315,7 @@ function generateReceiptHtml(
   lines.push(`<div style="text-align: right; font-weight: bold; font-size: 14px;">TOTAL: ${formatReceiptMoney(order.total)}</div>`);
   if (addonOf) lines.push(`<div style="text-align: center; font-weight: bold; font-size: 14px;">${escapeHtml(orderAddonDispatchLine(addonOf))}</div>`);
   lines.push('<hr>');
-  lines.push(`<div>PAGAMENTO: ${escapeHtml(formatOrderPayments(order))} ${order.payment_status === 'paid' ? '✓' : ''}</div>`);
+  lines.push(`<div>PAGAMENTO: ${escapeHtml(formatOrderPayments(order))} ${isReceiptPaymentPaid(order) ? '✓' : ''}</div>`);
   const receiptChange = resolveOrderChange(order);
   if (receiptChange) {
     lines.push(`<div style="font-weight: bold; font-size: 14px;">${escapeHtml(CHANGE_RECEIPT_LABEL)} ${formatReceiptMoney(receiptChange.changeDue)} ***</div>`);
