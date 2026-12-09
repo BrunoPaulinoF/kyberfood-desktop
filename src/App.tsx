@@ -1076,6 +1076,18 @@ function orderAutoPrintOff(order: Pick<Order, 'metadata'>): boolean {
   return order.metadata?.auto_print === false;
 }
 
+/**
+ * O pedido chegou COM os itens? A comanda automática só sai se sim.
+ *
+ * O aviso do realtime traz só a linha de `orders`; os itens vêm numa segunda busca, e quando
+ * ela falha (internet caindo no balcão) sobra o pedido sem itens. Imprimir essa cópia é
+ * comanda sem o que fazer. Sem itens o pedido NÃO é marcado: o polling (10s), que sempre traz
+ * os itens, imprime a comanda inteira. Trava: desktop-order-items-guard.test.ts.
+ */
+function orderItemsLoaded(order: Pick<Order, 'items'>): boolean {
+  return Array.isArray(order.items) && order.items.length > 0;
+}
+
 function classifyReceiptPrint(
   order: Order,
   opts: { printedLocally: boolean; queueSince: number; now: number; serverNow?: number },
@@ -2300,10 +2312,13 @@ function App() {
     }
     if (!panelPrintingOff && verdict === 'too_old') notifyStaleReceipt(order);
 
+    // SEM OS ITENS, NADA DE PAPEL (`orderItemsLoaded`): a cópia sem itens vem do realtime quando
+    // a busca dos itens falhou. O pedido não é marcado; o polling imprime a comanda inteira.
     const canPrint = verdict === 'print'
       && !panelPrintingOff
       && settingsRef.current.autoPrint
-      && !printingOrderIdsRef.current.has(order.id);
+      && !printingOrderIdsRef.current.has(order.id)
+      && orderItemsLoaded(order);
 
     if (firstSighting) {
       setLastOrderInfo({ number: orderDisplayNumber(order), at: Date.now(), printed: false });
@@ -2507,13 +2522,15 @@ function App() {
 
             // O evento traz só a linha de `orders`; os itens ficam em
             // `order_items`. Buscamos o pedido completo para a comanda sair certa.
+            // Se a busca falhar, `newOrder` fica SEM itens e não imprime (`orderItemsLoaded`).
             let newOrder = base;
             try {
-              const { data: full } = await supabase
+              const { data: full, error } = await supabase
                 .from('orders')
                 .select('*, items:order_items(*)')
                 .eq('id', base.id)
                 .single();
+              if (error) console.warn('Não consegui carregar os itens do novo pedido:', error);
               if (full) newOrder = full as unknown as Order;
             } catch (err) {
               console.error('Erro ao carregar itens do novo pedido:', err);
@@ -2557,7 +2574,9 @@ function App() {
             );
 
             if (['confirmed', 'preparing', 'delivering'].includes(updatedOrder.status) && !wasInProgress) {
-              if (wasInQueue) {
+              // A cópia da fila só serve se tiver os itens: a do INSERT cuja busca falhou não tem
+              // (Bem Caseira, 09/12/2026, pedido #2258 saiu sem itens). Sem eles, busca de novo.
+              if (wasInQueue && orderItemsLoaded(wasInQueue)) {
                 const merged = { ...wasInQueue, ...updatedOrder, items: updatedOrder.items ?? wasInQueue.items };
                 setInProgressOrders(prev => prev.some(o => o.id === merged.id) ? prev : [merged, ...prev]);
                 // PIX pago online: a impressão/som foi segurada no INSERT (pedido

@@ -19,8 +19,10 @@ name: Build App Desktop (Windows 7)
 #     .exe inteiro deixaria de abrir. No Windows 7 eles nunca funcionaram de qualquer forma;
 #   - atualização automática DESLIGADA: o pacote assinado do latest.json é o de 64 bits. O app
 #     Windows 7 lê o manifesto PRÓPRIO (latest-win7.json) e só oferece o instalador Windows 7;
-#   - o WebView2 vai DENTRO do instalador (embedBootstrapper). No Windows 7/8 a Microsoft instala
-#     a versão 109, a última para eles; o build principal baixa o instalador na hora.
+#   - o WebView2 109 (o último que roda no Windows 7/8) vai PRONTO dentro do app (fixedRuntime).
+#     O instalador do WebView2 que a Microsoft distribui hoje não abre no Windows 7 ("Ponto de
+#     entrada não encontrado: PackageIdFromFullName em KERNEL32.dll") e o instalador abortava.
+#     Ver o passo "Preparar o WebView2 109".
 #   - antes de publicar, `.github/scripts/win7-exe-check.mjs` lê a tabela de importação do .exe e
 #     REPROVA o build se aparecer função que o Windows 7 não tem. É a prova que temos sem um
 #     Windows 7 na esteira.
@@ -124,6 +126,61 @@ jobs:
       - name: Instalar dependências do frontend
         run: npm install
 
+      - name: Preparar o WebView2 109 (o último que roda no Windows 7) dentro do app
+        # O instalador do WebView2 que a Microsoft distribui HOJE traz um MicrosoftEdgeUpdate.exe
+        # que importa PackageIdFromFullName (Windows 8+): no Windows 7 ele para com "Ponto de
+        # entrada não encontrado" e o instalador do KyberFood aborta. Por isso a versão Windows 7
+        # leva o WebView2 109 PRONTO dentro do app: nada é baixado nem instalado da Microsoft no
+        # PC do cliente, e nada da Microsoft se atualiza depois e quebra de novo.
+        # Fonte: o instalador offline OFICIAL do WebView2 109.0.1518.140 x86 (a última versão para
+        # Windows 7/8), no catálogo do Windows Update da Microsoft. O SHA-256 é conferido ANTES de
+        # abrir: arquivo diferente para o build. Versão acima de 109 NÃO abre no Windows 7.
+        shell: bash
+        env:
+          WV2_URL: https://catalog.s.download.windowsupdate.com/c/msdownload/update/software/updt/2023/09/microsoftedgestandaloneinstallerx86_179f59bc54d73843d9288a9fd5609de0e507b911.exe
+          WV2_SHA256: 60b22c71128f10abc5e92dd8fed90ff6ca55b8382ba01e48d87faf1664746a31
+          WV2_VERSION: 109.0.1518.140
+          WV2_DIR: src-tauri/WebView2Runtime
+        run: |
+          set -euo pipefail
+          command -v 7z >/dev/null 2>&1 || export PATH="$PATH:/c/Program Files/7-Zip"
+          # Pasta relativa (sem caminho do Windows misturado ao do bash).
+          WORK=.webview2-tmp
+          rm -rf "$WORK" && mkdir -p "$WORK"
+          curl -fsSL --retry 4 --retry-delay 10 -o "$WORK/setup.exe" "$WV2_URL"
+          echo "$WV2_SHA256  $WORK/setup.exe" | sha256sum -c -
+          # 1) instalador offline -> pacote do WebView2 desta versão
+          7z x -y -o"$WORK/a" "$WORK/setup.exe" > /dev/null
+          PKG=$(find "$WORK/a" -maxdepth 1 -type f -name "MicrosoftEdge_X86_${WV2_VERSION}.exe*" | head -n1)
+          if [ -z "$PKG" ]; then echo "::error::Pacote do WebView2 $WV2_VERSION não encontrado no instalador."; exit 1; fi
+          # 2) pacote -> MSEDGE.7z (conforme a versão do 7-Zip, ele para antes, no MSEDGE.PACKED.7Z)
+          7z x -y -o"$WORK/b" "$PKG" > /dev/null
+          ARQ=$(find "$WORK/b" -type f -iname 'MSEDGE.7z' | head -n1)
+          if [ -z "$ARQ" ]; then
+            PACKED=$(find "$WORK/b" -type f -iname 'MSEDGE.PACKED.7Z' | head -n1)
+            if [ -z "$PACKED" ]; then echo "::error::MSEDGE.7z não encontrado no pacote do WebView2."; exit 1; fi
+            7z x -y -o"$WORK/b2" "$PACKED" > /dev/null
+            ARQ=$(find "$WORK/b2" -type f -iname 'MSEDGE.7z' | head -n1)
+          fi
+          if [ -z "$ARQ" ]; then echo "::error::MSEDGE.7z não encontrado no pacote do WebView2."; exit 1; fi
+          # 3) MSEDGE.7z -> Chrome-bin/<versão>: os arquivos do WebView2
+          7z x -y -o"$WORK/c" "$ARQ" > /dev/null
+          SRC="$WORK/c/Chrome-bin/$WV2_VERSION"
+          # O pacote também traz o NAVEGADOR Edge; fica só o que o WebView2 usa (a mesma lista do
+          # "Fixed Version" da Microsoft).
+          (cd "$SRC" && rm -rf msedge.exe msedge.exe.sig msedge_proxy.exe msedge_pwa_launcher.exe \
+            pwahelper.exe pwahelper.dll cookie_exporter.exe elevation_service.exe identity_helper.exe \
+            BHO VisualElements identity_proxy)
+          for f in msedgewebview2.exe msedge.dll EBWebView/x86/EmbeddedBrowserWebView.dll resources.pak \
+            icudtl.dat v8_context_snapshot.bin Locales/pt-BR.pak "$WV2_VERSION.manifest"; do
+            if [ ! -f "$SRC/$f" ]; then echo "::error::WebView2 incompleto: falta $f"; exit 1; fi
+          done
+          if [ -e "$SRC/msedge.exe" ]; then echo "::error::O navegador Edge ficou na pasta do WebView2."; exit 1; fi
+          rm -rf "$WV2_DIR"
+          mv "$SRC" "$WV2_DIR"
+          rm -rf "$WORK"
+          echo "WebView2 $WV2_VERSION pronto em $WV2_DIR: $(find "$WV2_DIR" -type f | wc -l) arquivos, $(du -sh "$WV2_DIR" | cut -f1)"
+
       - name: Aplicar a versão e a configuração da versão Windows 7
         shell: bash
         env:
@@ -140,7 +197,11 @@ jobs:
             j.tauri.updater.pubkey = '';
             j.tauri.allowlist.notification = { all: false };
             j.tauri.bundle.targets = ['nsis'];
-            j.tauri.bundle.windows.webviewInstallMode = { type: 'embedBootstrapper', silent: true };
+            // WebView2 109 dentro do app (passo anterior): o Tauri aponta o app para a pasta e o
+            // instalador NÃO roda instalador nenhum da Microsoft. A pasta vai como recurso porque
+            // o NSIS do Tauri 1 não a copia sozinho; o caminho é o MESMO nos dois lugares.
+            j.tauri.bundle.windows.webviewInstallMode = { type: 'fixedRuntime', path: 'WebView2Runtime' };
+            j.tauri.bundle.resources = [...(j.tauri.bundle.resources || []), 'WebView2Runtime/**/*'];
             fs.writeFileSync(p, JSON.stringify(j, null, 2) + '\n');
           "
 
