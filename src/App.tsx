@@ -40,6 +40,8 @@ import {
   orderAddonBlocks,
   orderAddonDispatchLine,
   orderAddonOriginalNumber,
+  categoryIdsByName,
+  productCategoryId,
   splitItemsByStation,
   stationOutageBlocks,
   stationPrintTarget,
@@ -842,7 +844,7 @@ export interface OrderItem {
   unit_price: number;
   subtotal: number;
   notes: string;
-  complements: Array<{ name?: string; price?: number; groupName?: string | null }>;
+  complements: Array<{ name?: string; price?: number; groupName?: string | null; receiptLabel?: string | null; receiptFraction?: boolean | null }>;
   // Tamanho escolhido (colunas novas em order_items; pedidos antigos não têm).
   size_id?: string | null;
   size_name?: string | null;
@@ -3249,15 +3251,25 @@ function App() {
           groups = [];
         } else {
           try {
-            const { data, error } = await supabase
-              .from('products')
-              .select('id, category_id')
-              .in('id', productIds)
-              .eq('store_id', store.id);
-            if (error) throw error;
+            // O produto guarda o NOME da categoria (`products.category`), não o id: as
+            // categorias da loja traduzem nome → id (ver categoryIdsByName).
+            const [productsRes, categoriesRes] = await Promise.all([
+              supabase
+                .from('products')
+                .select('id, category')
+                .in('id', productIds)
+                .eq('store_id', store.id),
+              supabase.from('categories').select('id, name').eq('store_id', store.id),
+            ]);
+            if (productsRes.error) throw productsRes.error;
+            if (categoriesRes.error) throw categoriesRes.error;
+            const idsByName = categoryIdsByName(
+              categoriesRes.data as Array<{ id: string; name: string | null }> | null,
+              cfg.stations,
+            );
             const categoryByProduct = new Map<string, string | null>();
-            for (const row of (data as Array<{ id: string; category_id: string | null }> | null) || []) {
-              categoryByProduct.set(row.id, row.category_id);
+            for (const row of (productsRes.data as Array<{ id: string; category: string | null }> | null) || []) {
+              categoryByProduct.set(row.id, productCategoryId(row.category, idsByName));
             }
             groups = splitItemsByStation(order.items, (id) => categoryByProduct.get(id), cfg.stations);
           } catch (err) {
@@ -5039,8 +5051,9 @@ function OrderDetails({
                   const flavorCount = countFlavors(item.complements);
                   const priceParts = splitItemAddonPrices({ complements: item.complements, quantity: item.quantity, subtotal: item.subtotal, isGift: item.is_gift });
                   return (item.complements || []).map((comp, compIndex) => {
-                    const compName = String(comp?.name || '').trim();
-                    if (!compName) return null;
+                    const rawCompName = String(comp?.name || '').trim();
+                    if (!rawCompName) return null;
+                    const compName = `${complementReceiptLabelPrefix(comp)}${rawCompName}`;
                     const compPrice = priceParts ? (priceParts.addonTotals[compIndex] ?? 0) : (Number(comp?.price) || 0);
                     return (
                       <p key={compIndex} className="text-sm text-gray-300">
@@ -5764,11 +5777,20 @@ function receiptDeliveryForecastText(
   return forecast ? `${forecast.label} ${formatOrderClock(forecast.at, timezone)}` : null;
 }
 
-// Sabores da pizza chegam como complementos do grupo "Sabores". Quando há mais de
-// um, cada sabor representa uma fração da pizza (1/2, 1/3...), o que deixa claro na
-// comanda e pra cozinha quanto de cada sabor a pizza leva.
-function isFlavorComplement(comp?: { groupName?: string | null } | null): boolean {
+// ESPELHA src/lib/complement-receipt.ts no app web (projetos separados, não há import).
+// O lojista decide no cadastro do grupo se o sabor sai como fração (`receiptFraction`) e o
+// rótulo curto do grupo na comanda (`receiptLabel`, "1ª PIZZA: CALABRESA"). Sem marca, a
+// regra de sempre: grupo com "sabor" no nome vira fração (1/2, 1/3...).
+const RECEIPT_LABEL_MAX_LENGTH = 30;
+function isFlavorComplement(comp?: { groupName?: string | null; receiptFraction?: boolean | null } | null): boolean {
+  if (comp?.receiptFraction === true) return true;
+  if (comp?.receiptFraction === false) return false;
   return String(comp?.groupName || '').toLowerCase().includes('sabor');
+}
+function complementReceiptLabelPrefix(comp?: { receiptLabel?: string | null } | null): string {
+  const raw = typeof comp?.receiptLabel === 'string' ? comp.receiptLabel.replace(/\s+/g, ' ').trim() : '';
+  const label = raw.slice(0, RECEIPT_LABEL_MAX_LENGTH).trim();
+  return label ? `${label.toUpperCase()}: ` : '';
 }
 
 // PREÇO DO ITEM SEPARADO DO PREÇO DOS ADICIONAIS. ESPELHA splitItemAddonPrices de
@@ -5807,12 +5829,12 @@ function splitItemAddonPrices(input: {
 }
 
 // Conta quantos sabores o item tem, para calcular a fração (1/N) de cada um.
-function countFlavors(complements?: Array<{ groupName?: string | null }> | null): number {
+function countFlavors(complements?: Array<{ groupName?: string | null; receiptFraction?: boolean | null }> | null): number {
   return (complements || []).filter(isFlavorComplement).length;
 }
 
 // Prefixo de fração de um sabor quando a pizza tem 2+ sabores (ex.: "1/2 ").
-function flavorFractionPrefix(comp: { groupName?: string | null }, flavorCount: number): string {
+function flavorFractionPrefix(comp: { groupName?: string | null; receiptFraction?: boolean | null }, flavorCount: number): string {
   return flavorCount >= 2 && isFlavorComplement(comp) ? `1/${flavorCount} ` : '';
 }
 
@@ -6066,8 +6088,9 @@ function buildReceiptBodyLayout(order: Order, store: Store, config: PrintConfig)
     // Adicional pago (borda, extra) mantém o valor.
     const flavorCount = countFlavors(item.complements);
     (item.complements || []).forEach((comp, compIndex) => {
-      const compName = String(comp?.name || '').trim().toUpperCase();
-      if (!compName) return;
+      const rawCompName = String(comp?.name || '').trim().toUpperCase();
+      if (!rawCompName) return;
+      const compName = `${complementReceiptLabelPrefix(comp)}${rawCompName}`;
       const compPrice = priceParts ? (priceParts.addonTotals[compIndex] ?? 0) : (Number(comp?.price) || 0);
       if (isFlavorComplement(comp)) {
         text({ text: `- ${flavorFractionPrefix(comp, flavorCount)}${compName}`, indent: 1 });
@@ -6141,6 +6164,7 @@ const STATION_TICKET_DEPS: StationTicketDeps = {
   clean: stripControlChars,
   sizeLabel: receiptSizeLabel,
   isFlavorComplement,
+  labelPrefix: complementReceiptLabelPrefix,
   scheduledLabel: SCHEDULED_RECEIPT_LABEL,
   orderNotesLabel: ORDER_NOTES_RECEIPT_LABEL,
   itemNotePrefix: ITEM_NOTE_RECEIPT_PREFIX,
@@ -6285,8 +6309,9 @@ function generateReceiptHtml(
     // Sabor de pizza com a fração (1/2, 1/3...) e SEM preço; adicional pago com o valor.
     const flavorCount = countFlavors(item.complements);
     (item.complements || []).forEach((comp, compIndex) => {
-      const compName = String(comp?.name || '').trim().toUpperCase();
-      if (!compName) return;
+      const rawCompName = String(comp?.name || '').trim().toUpperCase();
+      if (!rawCompName) return;
+      const compName = `${complementReceiptLabelPrefix(comp)}${rawCompName}`;
       const compPrice = priceParts ? (priceParts.addonTotals[compIndex] ?? 0) : (Number(comp?.price) || 0);
       const label = `${flavorFractionPrefix(comp, flavorCount)}${compName}`;
       const compText = isFlavorComplement(comp)

@@ -117,6 +117,38 @@ export function stationForCategory(stations: PrintStation[], categoryId: unknown
   return null;
 }
 
+/**
+ * O PRODUTO SE LIGA À CATEGORIA PELO NOME, NÃO POR ID: `products` não tem `category_id`, só
+ * `products.category` (texto), e renomear a categoria no cardápio regrava esse texto nos
+ * produtos. O cadastro do setor guarda o ID da categoria (`categories.id`), então o app lê as
+ * categorias da loja e traduz nome → id com este mapa.
+ *
+ * Nome igual em duas categorias (uma ativa, outra desligada): vence a que tem impressora — a
+ * escolha que põe o item na via em vez de deixá-lo só na comanda do caixa.
+ */
+export function categoryIdsByName(
+  categories: Array<{ id?: unknown; name?: unknown }> | null | undefined,
+  stations: PrintStation[],
+): Map<string, string> {
+  const byName = new Map<string, string>();
+  for (const category of categories || []) {
+    const id = typeof category?.id === 'string' ? category.id : '';
+    const name = typeof category?.name === 'string' ? category.name.trim() : '';
+    if (!id || !name) continue;
+    const current = byName.get(name);
+    if (current === undefined || (!stationForCategory(stations, current) && stationForCategory(stations, id))) {
+      byName.set(name, id);
+    }
+  }
+  return byName;
+}
+
+/** O id da categoria de um produto, pelo texto `products.category`; desconhecida = `null`. */
+export function productCategoryId(categoryName: unknown, idsByName: Map<string, string>): string | null {
+  const name = typeof categoryName === 'string' ? categoryName.trim() : '';
+  return name ? idsByName.get(name) ?? null : null;
+}
+
 /** Os produtos do pedido cuja categoria precisa ser conhecida (sem repetição). */
 export function stationProductIds(items: Array<{ product_id?: unknown }> | null | undefined): string[] {
   const ids = new Set<string>();
@@ -251,7 +283,7 @@ export interface StationTicketItem {
   product_name?: unknown;
   size_name?: string | null;
   notes?: unknown;
-  complements?: Array<{ name?: string; groupName?: string | null }> | null;
+  complements?: Array<{ name?: string; groupName?: string | null; receiptLabel?: string | null; receiptFraction?: boolean | null }> | null;
 }
 
 export interface StationTicketInput {
@@ -278,7 +310,9 @@ export interface StationTicketInput {
 export interface StationTicketDeps {
   clean: (value: unknown) => string;
   sizeLabel: (raw?: string | null) => string | null;
-  isFlavorComplement: (comp: { groupName?: string | null }) => boolean;
+  isFlavorComplement: (comp: { groupName?: string | null; receiptFraction?: boolean | null }) => boolean;
+  /** "1ª PIZZA: " quando o grupo tem nome na comanda; '' sem ele. */
+  labelPrefix: (comp: { receiptLabel?: string | null }) => string;
   scheduledLabel: string;
   orderNotesLabel: string;
   itemNotePrefix: string;
@@ -320,8 +354,9 @@ export function buildStationTicketLayout(input: StationTicketInput, deps: Statio
     const complements = Array.isArray(item.complements) ? item.complements : [];
     const flavorCount = complements.filter((comp) => comp && deps.isFlavorComplement(comp)).length;
     for (const comp of complements) {
-      const name = String(comp?.name || '').trim().toUpperCase();
-      if (!name) continue;
+      const rawName = String(comp?.name || '').trim().toUpperCase();
+      if (!rawName) continue;
+      const name = `${deps.labelPrefix(comp)}${rawName}`;
       if (deps.isFlavorComplement(comp)) {
         blocks.push({ kind: 'text', text: `- ${flavorCount >= 2 ? `1/${flavorCount} ` : ''}${name}`, indent: 1 });
       } else {
