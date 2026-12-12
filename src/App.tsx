@@ -5069,14 +5069,14 @@ function OrderDetails({
                 {(() => {
                   const flavorCount = countFlavors(item.complements);
                   const priceParts = splitItemAddonPrices({ complements: item.complements, quantity: item.quantity, subtotal: item.subtotal, isGift: item.is_gift });
-                  return (item.complements || []).map((comp, compIndex) => {
+                  return groupRepeatedComplements(item.complements).map(({ comp, indexes }) => {
                     const rawCompName = String(comp?.name || '').trim();
                     if (!rawCompName) return null;
                     const compName = `${complementReceiptLabelPrefix(comp)}${rawCompName}`;
-                    const compPrice = priceParts ? (priceParts.addonTotals[compIndex] ?? 0) : (Number(comp?.price) || 0);
+                    const compPrice = sumRepeatedComplementPrice(indexes, (compIndex) => (priceParts ? (priceParts.addonTotals[compIndex] ?? 0) : (Number(comp?.price) || 0)));
                     return (
-                      <p key={compIndex} className="text-sm text-gray-300">
-                        {isFlavorComplement(comp) ? '- ' : '+ '}{flavorFractionPrefix(comp, flavorCount)}{compName}{!isFlavorComplement(comp) && compPrice > 0 ? ` (${formatReceiptMoney(compPrice)})` : ''}
+                      <p key={indexes[0]} className="text-sm text-gray-300">
+                        {isFlavorComplement(comp) ? '- ' : `+ ${repeatedComplementPrefix(indexes.length)}`}{flavorFractionPrefix(comp, flavorCount)}{compName}{!isFlavorComplement(comp) && compPrice > 0 ? ` (${formatReceiptMoney(compPrice)})` : ''}
                       </p>
                     );
                   });
@@ -5847,6 +5847,43 @@ function splitItemAddonPrices(input: {
   return { base: baseCents / 100, addonTotals };
 }
 
+// ADICIONAIS REPETIDOS VIRAM UMA LINHA SÓ ("+ 20x CARNE"). ESPELHA groupRepeatedComplements,
+// repeatedComplementPrefix e sumRepeatedComplementPrice de src/lib/complement-receipt.ts no app
+// web. Junta só o que é IDÊNTICO na linha (rótulo, nome e preço), na ordem da 1ª aparição;
+// sabor com fração nunca junta. Sem repetição, um grupo por complemento: comanda igual à de antes.
+function groupRepeatedComplements<
+  T extends { name?: string | null; price?: number | string | null; groupName?: string | null; receiptLabel?: string | null; receiptFraction?: boolean | null },
+>(complements?: Array<T | null | undefined> | null): Array<{ comp: T; indexes: number[] }> {
+  const runs: Array<{ comp: T; indexes: number[] }> = [];
+  const byKey = new Map<string, { comp: T; indexes: number[] }>();
+  (complements || []).forEach((comp, index) => {
+    if (!comp) return;
+    const name = String(comp.name || '').trim().toUpperCase();
+    if (!name || isFlavorComplement(comp)) {
+      runs.push({ comp, indexes: [index] });
+      return;
+    }
+    const key = JSON.stringify([complementReceiptLabelPrefix(comp), name, Number(comp.price) || 0]);
+    const known = byKey.get(key);
+    if (known) {
+      known.indexes.push(index);
+      return;
+    }
+    const run = { comp, indexes: [index] };
+    byKey.set(key, run);
+    runs.push(run);
+  });
+  return runs;
+}
+
+function repeatedComplementPrefix(count: number): string {
+  return count > 1 ? `${count}x ` : '';
+}
+
+function sumRepeatedComplementPrice(indexes: number[], priceOf: (index: number) => number): number {
+  return indexes.reduce((cents, index) => cents + Math.round((Number(priceOf(index)) || 0) * 100), 0) / 100;
+}
+
 // Conta quantos sabores o item tem, para calcular a fração (1/N) de cada um.
 function countFlavors(complements?: Array<{ groupName?: string | null; receiptFraction?: boolean | null }> | null): number {
   return (complements || []).filter(isFlavorComplement).length;
@@ -6106,17 +6143,18 @@ function buildReceiptBodyLayout(order: Order, store: Store, config: PrintConfig)
     // Sabor de pizza sai com a fração (1/2, 1/3...) e SEM preço — o valor já está no item.
     // Adicional pago (borda, extra) mantém o valor.
     const flavorCount = countFlavors(item.complements);
-    (item.complements || []).forEach((comp, compIndex) => {
+    // Adicional REPETIDO sai numa linha só ("+ 20x CARNE") com o valor somado.
+    groupRepeatedComplements(item.complements).forEach(({ comp, indexes }) => {
       const rawCompName = String(comp?.name || '').trim().toUpperCase();
       if (!rawCompName) return;
       const compName = `${complementReceiptLabelPrefix(comp)}${rawCompName}`;
-      const compPrice = priceParts ? (priceParts.addonTotals[compIndex] ?? 0) : (Number(comp?.price) || 0);
+      const compPrice = sumRepeatedComplementPrice(indexes, (compIndex) => (priceParts ? (priceParts.addonTotals[compIndex] ?? 0) : (Number(comp?.price) || 0)));
       if (isFlavorComplement(comp)) {
         text({ text: `- ${flavorFractionPrefix(comp, flavorCount)}${compName}`, indent: 1 });
       } else if (compPrice > 0) {
-        row({ left: `+ ${compName}`, right: money(compPrice), indent: 1 });
+        row({ left: `+ ${repeatedComplementPrefix(indexes.length)}${compName}`, right: money(compPrice), indent: 1 });
       } else {
-        text({ text: `+ ${compName}`, indent: 1 });
+        text({ text: `+ ${repeatedComplementPrefix(indexes.length)}${compName}`, indent: 1 });
       }
     });
     // Observação do ITEM em destaque, colada no produto a que pertence.
@@ -6327,15 +6365,16 @@ function generateReceiptHtml(
     lines.push(`<div><strong>${item.quantity}x ${escapeHtml(`${String(item.product_name || '').toUpperCase()}${sizeText}`)}</strong> - ${escapeHtml(priceText)}</div>`);
     // Sabor de pizza com a fração (1/2, 1/3...) e SEM preço; adicional pago com o valor.
     const flavorCount = countFlavors(item.complements);
-    (item.complements || []).forEach((comp, compIndex) => {
+    groupRepeatedComplements(item.complements).forEach(({ comp, indexes }) => {
       const rawCompName = String(comp?.name || '').trim().toUpperCase();
       if (!rawCompName) return;
       const compName = `${complementReceiptLabelPrefix(comp)}${rawCompName}`;
-      const compPrice = priceParts ? (priceParts.addonTotals[compIndex] ?? 0) : (Number(comp?.price) || 0);
+      const compPrice = sumRepeatedComplementPrice(indexes, (compIndex) => (priceParts ? (priceParts.addonTotals[compIndex] ?? 0) : (Number(comp?.price) || 0)));
       const label = `${flavorFractionPrefix(comp, flavorCount)}${compName}`;
+      const repeated = repeatedComplementPrefix(indexes.length);
       const compText = isFlavorComplement(comp)
         ? `- ${label}`
-        : compPrice > 0 ? `+ ${label} (${formatReceiptMoney(compPrice)})` : `+ ${label}`;
+        : compPrice > 0 ? `+ ${repeated}${label} (${formatReceiptMoney(compPrice)})` : `+ ${repeated}${label}`;
       lines.push(`<div style="font-size: 10px; margin-left: 10px;">${escapeHtml(compText)}</div>`);
     });
     if (item.notes) {

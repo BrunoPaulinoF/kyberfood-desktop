@@ -353,13 +353,23 @@ export function buildStationTicketLayout(input: StationTicketInput, deps: Statio
     });
     const complements = Array.isArray(item.complements) ? item.complements : [];
     const flavorCount = complements.filter((comp) => comp && deps.isFlavorComplement(comp)).length;
+    // Adicional REPETIDO sai numa linha só ("+ 20x CARNE"): a via não tem preço, então junta
+    // pelo texto da linha, na ordem da 1ª aparição. Sabor com fração nunca junta.
+    const addonLines = new Map<string, { at: number; count: number }>();
     for (const comp of complements) {
       const rawName = String(comp?.name || '').trim().toUpperCase();
       if (!rawName) continue;
       const name = `${deps.labelPrefix(comp)}${rawName}`;
       if (deps.isFlavorComplement(comp)) {
         blocks.push({ kind: 'text', text: `- ${flavorCount >= 2 ? `1/${flavorCount} ` : ''}${name}`, indent: 1 });
+        continue;
+      }
+      const known = addonLines.get(name);
+      if (known) {
+        known.count += 1;
+        blocks[known.at] = { kind: 'text', text: `+ ${known.count}x ${name}`, indent: 1 };
       } else {
+        addonLines.set(name, { at: blocks.length, count: 1 });
         blocks.push({ kind: 'text', text: `+ ${name}`, indent: 1 });
       }
     }
