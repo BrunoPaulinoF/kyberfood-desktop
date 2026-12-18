@@ -699,6 +699,27 @@ function isPickupPaymentUndecided(order: Order): boolean {
   return order.metadata?.pickup_payment_undecided === true
     && String(order.metadata?.order_type || '').trim().toLowerCase() === 'pickup';
 }
+// PIX (chave) que pagou só uma PARTE (PIX + dinheiro/cartão na entrega). ESPELHO de
+// receiptPartialPayment (src/lib/desktop-print-config.ts) e pixKeyProofPartialPayment
+// (src/lib/pix-key-proof.ts) no app web — mudou lá, muda aqui. A comanda diz o que já entrou
+// no PIX e quanto o entregador COBRA; `null` = a linha "STATUS:" de sempre. Na dúvida, null.
+const PARTIAL_PIX_PAID_RECEIPT_LABEL = 'STATUS: PIX PAGO';
+const PARTIAL_DUE_RECEIPT_LABEL = '*** COBRAR';
+function receiptPartialPayment(order: Pick<Order, 'payment_status' | 'payment_method' | 'total' | 'metadata'>): { paid: number; due: number } | null {
+  if (order.payment_status === 'paid') return null;
+  if ((order.payment_method || '').toLowerCase() !== 'pix_key') return null;
+  const proof = order.metadata?.pix_key_proof;
+  if (!proof || proof.required !== true || proof.status !== 'accepted') return null;
+  const covered = proof.expected_amount;
+  if (typeof covered !== 'number' || !Number.isFinite(covered) || covered <= 0) return null;
+  const rawTotal: unknown = order.total;
+  if (typeof rawTotal !== 'number' && typeof rawTotal !== 'string') return null;
+  const total = Number(rawTotal);
+  if (!Number.isFinite(total) || total <= 0) return null;
+  const due = Math.round((total - covered) * 100) / 100;
+  if (due < 0.01) return null;
+  return { paid: Math.round(covered * 100) / 100, due };
+}
 // A comanda diz PAGO? ESPELHO de isReceiptPaymentPaid (src/lib/desktop-print-config.ts) e de
 // isOrderPaidByPixKeyProof (src/lib/pix-key-proof.ts) no app web — mudou lá, muda aqui.
 // Pago é o `paid` explícito OU o PIX (chave) cujo comprovante foi ACEITO cobrindo o pedido
@@ -5093,10 +5114,10 @@ function OrderDetails({
         
         {/* OBSERVAÇÃO DO PEDIDO logo abaixo dos itens (antes ficava no fim da tela, depois
             do pagamento) e em destaque — mesma ordem da comanda impressa. */}
-        {order.notes && (
+        {stripPickupOrderNote(order.notes) && (
           <div className="mt-4 rounded-lg border-2 border-amber-500 bg-amber-950/40 p-3">
             <p className="text-sm font-bold text-amber-400 mb-1">OBSERVAÇÃO DO PEDIDO</p>
-            <p className="text-lg font-bold text-amber-200">{order.notes}</p>
+            <p className="text-lg font-bold text-amber-200">{stripPickupOrderNote(order.notes)}</p>
           </div>
         )}
 
@@ -5138,6 +5159,17 @@ function OrderDetails({
             <div className="mt-3 rounded bg-orange-950 px-3 py-2 text-orange-200">
               <span className="font-bold">Levar de troco: {formatReceiptMoney(change.changeDue)}</span>
               <span className="ml-2 text-sm opacity-80">(cliente paga com {formatReceiptMoney(change.changeFor)})</span>
+            </div>
+          );
+        })()}
+        {/* PIX que pagou só uma parte: o mesmo "PIX pago / cobrar" que sai no papel. */}
+        {(() => {
+          const partial = receiptPartialPayment(order);
+          if (!partial) return null;
+          return (
+            <div className="mt-3 rounded bg-orange-950 px-3 py-2 text-orange-200">
+              <span>PIX pago: {formatReceiptMoney(partial.paid)}</span>
+              <span className="ml-2 font-bold">Cobrar: {formatReceiptMoney(partial.due)}</span>
             </div>
           );
         })()}
@@ -5732,6 +5764,20 @@ function isPickupOrder(order: Pick<Order, 'delivery_address' | 'notes' | 'metada
   return pickupText.test(String(order.delivery_address || '')) || pickupText.test(String(order.notes || ''));
 }
 
+// Observação do pedido SEM o marcador de retirada (o tipo já vai no topo da comanda).
+// ESPELHA stripPickupOrderNote de src/lib/order-pickup.ts.
+const PICKUP_ORDER_NOTE = 'RETIRADA NO BALCÃO (cliente retira na loja)';
+function stripPickupOrderNote(notes?: string | null): string | null {
+  if (!notes) return null;
+  // Sem o marcador, a observação sai EXATAMENTE como veio (nem o ponto final muda).
+  if (!String(notes).includes(PICKUP_ORDER_NOTE)) return String(notes).trim() || null;
+  const cleaned = String(notes)
+    .split(PICKUP_ORDER_NOTE).join('')
+    .replace(/^[\s.,;:-]+|[\s.,;:-]+$/g, '')
+    .trim();
+  return cleaned || null;
+}
+
 // Nome da MESA do pedido feito no salão (QR Code ou garçom), ou ''. ESPELHA readOrderTable e
 // tableDisplayName de src/lib/dining/tables.ts: "12" vira "Mesa 12"; "Varanda 3" fica.
 function orderTableName(order: Pick<Order, 'metadata'>): string {
@@ -6162,10 +6208,11 @@ function buildReceiptBodyLayout(order: Order, store: Store, config: PrintConfig)
   });
 
   // OBSERVAÇÃO DO PEDIDO logo abaixo dos ITENS e em destaque: é instrução de PRODUÇÃO.
-  if (config.showOrderNotes && order.notes) {
+  const orderNotes = stripPickupOrderNote(order.notes);
+  if (config.showOrderNotes && orderNotes) {
     rule();
     text({ text: ORDER_NOTES_RECEIPT_LABEL, strong: true });
-    text({ text: String(order.notes), strong: true });
+    text({ text: orderNotes, strong: true });
   }
 
   rule();
@@ -6190,7 +6237,14 @@ function buildReceiptBodyLayout(order: Order, store: Store, config: PrintConfig)
     // monta a sacola fazer de cabeça.
     const change = resolveOrderChange(order);
     if (change) text({ text: `${CHANGE_RECEIPT_LABEL} ${money(change.changeDue)} ***`, strong: true });
-    text({ text: `STATUS: ${isReceiptPaymentPaid(order) ? 'PAGO' : 'PENDENTE'}` });
+    // PIX na chave que pagou só uma parte: diz o que JÁ entrou e quanto o entregador cobra.
+    const partial = receiptPartialPayment(order);
+    if (partial) {
+      text({ text: `${PARTIAL_PIX_PAID_RECEIPT_LABEL} ${money(partial.paid)}` });
+      text({ text: `${PARTIAL_DUE_RECEIPT_LABEL} ${money(partial.due)} ***`, strong: true });
+    } else {
+      text({ text: `STATUS: ${isReceiptPaymentPaid(order) ? 'PAGO' : 'PENDENTE'}` });
+    }
   }
 
   if (config.footerText.trim()) {
@@ -6246,7 +6300,7 @@ function buildOrderStationLayout(
       scheduledText: order.scheduled_at ? formatOrderDateTime(order.scheduled_at, store.timezone) : null,
       customerName: receiptCustomerName(order.customer_name),
       items,
-      orderNotes: order.notes,
+      orderNotes: stripPickupOrderNote(order.notes),
       outage,
       addonOf: orderAddonOriginalNumber(order),
     },
@@ -6386,10 +6440,11 @@ function generateReceiptHtml(
   });
 
   // OBSERVAÇÃO DO PEDIDO logo abaixo dos itens, em destaque (antes ia para o rodapé).
-  if (order.notes) {
+  const htmlOrderNotes = stripPickupOrderNote(order.notes);
+  if (htmlOrderNotes) {
     lines.push('<hr>');
     lines.push(`<div style="font-weight: bold;">${escapeHtml(ORDER_NOTES_RECEIPT_LABEL)}</div>`);
-    lines.push(`<div style="font-size: 15px; font-weight: bold;">${escapeHtml(order.notes)}</div>`);
+    lines.push(`<div style="font-size: 15px; font-weight: bold;">${escapeHtml(htmlOrderNotes)}</div>`);
   }
 
   lines.push('<hr>');
@@ -6402,6 +6457,11 @@ function generateReceiptHtml(
   const receiptChange = resolveOrderChange(order);
   if (receiptChange) {
     lines.push(`<div style="font-weight: bold; font-size: 14px;">${escapeHtml(CHANGE_RECEIPT_LABEL)} ${formatReceiptMoney(receiptChange.changeDue)} ***</div>`);
+  }
+  const receiptPartial = receiptPartialPayment(order);
+  if (receiptPartial) {
+    lines.push(`<div>${escapeHtml(PARTIAL_PIX_PAID_RECEIPT_LABEL)} ${formatReceiptMoney(receiptPartial.paid)}</div>`);
+    lines.push(`<div style="font-weight: bold; font-size: 14px;">${escapeHtml(PARTIAL_DUE_RECEIPT_LABEL)} ${formatReceiptMoney(receiptPartial.due)} ***</div>`);
   }
 
   lines.push('<hr>');
