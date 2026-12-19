@@ -85,6 +85,91 @@ struct PrinterInfo2W {
     average_ppm: Dword,
 }
 
+/// `JOB_INFO_1W` completo (ordem e tipos do `winspool.h`): um documento parado na fila do
+/// Windows. O app lê o número, o nome do documento e o estado.
+#[repr(C)]
+struct JobInfo1W {
+    job_id: Dword,
+    p_printer_name: *const u16,
+    p_machine_name: *const u16,
+    p_user_name: *const u16,
+    p_document: *const u16,
+    p_datatype: *const u16,
+    p_status: *const u16,
+    status: Dword,
+    priority: Dword,
+    position: Dword,
+    total_pages: Dword,
+    pages_printed: Dword,
+    /// `SYSTEMTIME`: oito campos de 16 bits.
+    submitted: [u16; 8],
+}
+
+/// `PRINTER_DEFAULTSW`: só para pedir o acesso de ADMINISTRAR a impressora (limpar a fila
+/// inteira de uma vez e tirar a pausa). Conta comum do Windows normalmente NÃO tem esse
+/// acesso — por isso ele é tentado por último e a recusa não é erro.
+#[repr(C)]
+struct PrinterDefaultsW {
+    p_datatype: *const u16,
+    p_dev_mode: *mut c_void,
+    desired_access: Dword,
+}
+
+const PRINTER_ACCESS_ADMINISTER: Dword = 0x0000_0004;
+const PRINTER_CONTROL_RESUME: Dword = 2;
+const PRINTER_CONTROL_PURGE: Dword = 3;
+/// "Reiniciar" da fila do Windows: o documento é impresso de novo, do começo.
+const JOB_CONTROL_RESTART: Dword = 4;
+const JOB_CONTROL_DELETE: Dword = 5;
+/// O documento JÁ saiu no papel (fila com "manter documentos impressos"): não é comanda perdida.
+const JOB_STATUS_PRINTED: Dword = 0x0000_0080;
+const JOB_STATUS_COMPLETE: Dword = 0x0000_1000;
+/// Teto de documentos lidos da fila numa volta (fila travada de loja não chega perto).
+const RESET_MAX_JOBS: Dword = 500;
+
+/// Nome do documento que o app põe na fila do Windows. Com a etiqueta do pedido no fim
+/// (`set_document_label`), o "Destravar impressora" sabe DE QUAL pedido era cada comanda que
+/// ficou presa.
+const DOC_NAME: &str = "KyberFood Comanda";
+
+/// Etiqueta do documento em impressão. Quem a escreve é o comando do Tauri, DENTRO do
+/// cadeado de impressão (`PRINT_LOCK` em `main.rs`): uma impressão por vez, então a etiqueta
+/// lida por `send_raw` é sempre a da comanda que está saindo.
+static DOC_LABEL: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+/// Define (ou limpa, com `None`) a etiqueta do próximo documento. Só letras, números, `-`,
+/// `_` e `:` passam: o nome do documento aparece na fila do Windows e nada vindo do pedido
+/// deve conseguir escrever texto livre ali.
+pub fn set_document_label(label: Option<String>) {
+    let clean = label
+        .map(|l| l.chars().filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | ':')).take(80).collect::<String>())
+        .filter(|l| !l.is_empty());
+    *DOC_LABEL.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = clean;
+}
+
+fn current_document_name() -> String {
+    let label = DOC_LABEL.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone();
+    match label {
+        Some(l) => format!("{} {}", DOC_NAME, l),
+        None => DOC_NAME.to_string(),
+    }
+}
+
+/// O que o "Destravar impressora" encontrou e fez na fila de UMA impressora.
+pub struct ResetReport {
+    /// Documentos que estavam na fila (de qualquer programa).
+    pub found: u32,
+    /// Quantos deles o Windows aceitou apagar.
+    pub removed: u32,
+    /// Etiquetas das comandas do KyberFood que estavam presas SEM ter saído no papel.
+    pub unprinted_labels: Vec<String>,
+    /// Documentos de OUTROS programas que o Windows aceitou imprimir de novo (não apagados).
+    pub restarted: u32,
+    /// Documentos que continuam na fila depois da limpeza e que não deveriam: no modo normal,
+    /// só os do KyberFood; no "apagar tudo", qualquer um.
+    pub remaining: u32,
+}
+
 #[repr(C)]
 struct ShellExecuteInfoW {
     cb_size: Dword,
@@ -124,6 +209,18 @@ extern "system" {
     ) -> Bool32;
     fn GetDefaultPrinterW(buffer: *mut u16, size: *mut Dword) -> Bool32;
     fn GetPrinterW(printer: Handle, level: Dword, printer_info: *mut u8, buf_size: Dword, needed: *mut Dword) -> Bool32;
+    fn EnumJobsW(
+        printer: Handle,
+        first_job: Dword,
+        no_jobs: Dword,
+        level: Dword,
+        job: *mut u8,
+        buf_size: Dword,
+        needed: *mut Dword,
+        returned: *mut Dword,
+    ) -> Bool32;
+    fn SetJobW(printer: Handle, job_id: Dword, level: Dword, job: *mut u8, command: Dword) -> Bool32;
+    fn SetPrinterW(printer: Handle, level: Dword, printer_info: *mut u8, command: Dword) -> Bool32;
 }
 
 #[link(name = "shell32")]
@@ -328,7 +425,7 @@ pub fn send_raw(printer: &str, bytes: &[u8]) -> Result<(), String> {
     }
     let handle = PrinterHandle(handle);
 
-    let doc_name = wide("KyberFood Comanda");
+    let doc_name = wide(&current_document_name());
     let datatype = wide("RAW");
     let doc_info = DocInfo1W {
         p_doc_name: doc_name.as_ptr(),
@@ -348,6 +445,117 @@ pub fn send_raw(printer: &str, bytes: &[u8]) -> Result<(), String> {
     // job fica pendurado na fila e a impressora não aceita o próximo.
     unsafe { EndDocPrinter(handle.0) };
     result
+}
+
+/// Lê a fila de documentos de uma impressora já aberta: (número, nome do documento, estado).
+fn list_jobs(handle: Handle) -> Vec<(Dword, String, Dword)> {
+    let mut needed: Dword = 0;
+    let mut returned: Dword = 0;
+    unsafe {
+        EnumJobsW(handle, 0, RESET_MAX_JOBS, 1, std::ptr::null_mut(), 0, &mut needed, &mut returned);
+    }
+    if needed == 0 {
+        return Vec::new();
+    }
+    // `Vec<u64>`: o buffer guarda structs com ponteiros, então precisa do alinhamento deles.
+    let mut buffer: Vec<u64> = vec![0; (needed as usize + 7) / 8 + 1];
+    let size = Dword::try_from(buffer.len() * 8).unwrap_or(Dword::MAX);
+    let ok = unsafe {
+        EnumJobsW(handle, 0, RESET_MAX_JOBS, 1, buffer.as_mut_ptr() as *mut u8, size, &mut needed, &mut returned)
+    };
+    if ok == 0 {
+        return Vec::new();
+    }
+    let jobs = buffer.as_ptr() as *const JobInfo1W;
+    (0..returned as usize)
+        .map(|index| {
+            let job = unsafe { &*jobs.add(index) };
+            (job.job_id, unsafe { read_wide(job.p_document) }, job.status)
+        })
+        .collect()
+}
+
+/// DESTRAVAR A IMPRESSORA: apaga tudo o que está parado na fila do Windows desta impressora e
+/// devolve quais comandas do KyberFood estavam presas sem ter saído (para o app reimprimir).
+///
+/// Sem processo filho e sem reiniciar serviço (isso pede administrador e é o que o antivírus
+/// acusa): só a API de impressão. Cada documento é tratado um a um — o usuário pode mexer nos
+/// documentos que ele mesmo mandou. SE a conta puder administrar a impressora, tira a pausa
+/// (e, no "apagar tudo", limpa a fila inteira); a recusa aqui é o normal e não é erro.
+///
+/// DOCUMENTO DE OUTRO PROGRAMA (iFood, PDV) NÃO É APAGADO no modo normal: o app não tem como
+/// reimprimi-lo (o conteúdo fica numa pasta que só o administrador lê), então ele pede ao
+/// Windows para REINICIAR o documento. `purge_all` (segunda tentativa, escolhida na tela)
+/// apaga tudo, para a fila que continua presa por causa de um documento alheio com defeito.
+pub fn reset_printer(printer: &str, purge_all: bool) -> Result<ResetReport, String> {
+    let printer_name = wide(printer);
+    let mut handle: Handle = std::ptr::null_mut();
+    let opened = unsafe { OpenPrinterW(printer_name.as_ptr(), &mut handle, std::ptr::null_mut()) };
+    if opened == 0 || handle.is_null() {
+        return Err(last_error(&format!("Não consegui abrir a impressora '{}'", printer)));
+    }
+    let handle = PrinterHandle(handle);
+
+    let jobs = list_jobs(handle.0);
+    let found = jobs.len() as u32;
+    let mut removed: u32 = 0;
+    let mut restarted: u32 = 0;
+    let mut unprinted_labels: Vec<String> = Vec::new();
+    let prefix = format!("{} ", DOC_NAME);
+    for (job_id, document, status) in &jobs {
+        if !purge_all && !document.starts_with(DOC_NAME) {
+            // De outro programa: imprime de novo, a não ser que já tenha saído no papel.
+            let already_printed = status & (JOB_STATUS_PRINTED | JOB_STATUS_COMPLETE) != 0;
+            if !already_printed
+                && unsafe { SetJobW(handle.0, *job_id, 0, std::ptr::null_mut(), JOB_CONTROL_RESTART) } != 0
+            {
+                restarted += 1;
+            }
+            continue;
+        }
+        let deleted = unsafe { SetJobW(handle.0, *job_id, 0, std::ptr::null_mut(), JOB_CONTROL_DELETE) } != 0;
+        if !deleted {
+            continue;
+        }
+        removed += 1;
+        let already_printed = status & (JOB_STATUS_PRINTED | JOB_STATUS_COMPLETE) != 0;
+        if already_printed {
+            continue;
+        }
+        if let Some(label) = document.strip_prefix(&prefix) {
+            if !label.is_empty() {
+                unprinted_labels.push(label.to_string());
+            }
+        }
+    }
+
+    // Melhor esforço, só para quem pode administrar a impressora.
+    {
+        let mut admin: Handle = std::ptr::null_mut();
+        let mut defaults = PrinterDefaultsW {
+            p_datatype: std::ptr::null(),
+            p_dev_mode: std::ptr::null_mut(),
+            desired_access: PRINTER_ACCESS_ADMINISTER,
+        };
+        let ok = unsafe {
+            OpenPrinterW(printer_name.as_ptr(), &mut admin, &mut defaults as *mut PrinterDefaultsW as *mut c_void)
+        };
+        if ok != 0 && !admin.is_null() {
+            let admin = PrinterHandle(admin);
+            unsafe {
+                if purge_all {
+                    SetPrinterW(admin.0, 0, std::ptr::null_mut(), PRINTER_CONTROL_PURGE);
+                }
+                SetPrinterW(admin.0, 0, std::ptr::null_mut(), PRINTER_CONTROL_RESUME);
+            }
+        }
+    }
+
+    let remaining = list_jobs(handle.0)
+        .iter()
+        .filter(|(_, document, _)| purge_all || document.starts_with(DOC_NAME))
+        .count() as u32;
+    Ok(ResetReport { found, removed, unprinted_labels, restarted, remaining })
 }
 
 /// Uma página com todos os bytes: a comanda térmica é um fluxo contínuo, e o corte já vem

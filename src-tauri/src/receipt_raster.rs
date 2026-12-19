@@ -515,8 +515,7 @@ pub fn build_escpos_graphic(layout_json: &str, width_cols: i32, font_pt: f64) ->
     out.extend_from_slice(&[0x1B, 0x40]); // ESC @ — inicializa
     out.extend_from_slice(&[0x1B, 0x61, 0x00]); // ESC a 0 — alinhado à esquerda
     push_raster_bands(&mut out, bytes_per_row, &rows);
-    out.extend_from_slice(b"\n\n\n\n");
-    out.extend_from_slice(&[0x1D, 0x56, 0x42, 0x00]); // GS V 66 0 — corte parcial
+    out.extend_from_slice(&ESCPOS_FEED_AND_CUT); // avanço + guilhotina (GS V 66 0 e ESC m)
     Ok(out)
 }
 
@@ -535,9 +534,14 @@ fn push_raster_bands(out: &mut Vec<u8>, bytes_per_row: usize, rows: &[Vec<u8>]) 
     }
 }
 
+/// O corte da guilhotina, em DOIS comandos para cortar em qualquer impressora: `GS V 66 0`
+/// (corte parcial do ESC/POS) e `ESC m` (o corte antigo que a Daruma entende quando ignora o
+/// `GS V`). Quem corta nos dois corta duas vezes no mesmo ponto; sem guilhotina, ignora.
+pub const ESCPOS_CUT: [u8; 6] = [0x1D, 0x56, 0x42, 0x00, 0x1B, 0x6D];
+
 /// O fecho de toda comanda do modo texto, como `build_escpos` (main.rs) o escreve: avanço de
-/// papel e corte parcial (`GS V 66 0`).
-pub const ESCPOS_FEED_AND_CUT: [u8; 8] = [b'\n', b'\n', b'\n', b'\n', 0x1D, 0x56, 0x42, 0x00];
+/// papel e o corte (`ESCPOS_CUT`).
+pub const ESCPOS_FEED_AND_CUT: [u8; 10] = [b'\n', b'\n', b'\n', b'\n', 0x1D, 0x56, 0x42, 0x00, 0x1B, 0x6D];
 
 /// A comanda do MODO TEXTO com o QR do ENTREGADOR (imagem) entre o texto e o corte: UMA
 /// comanda, UM corte. `build_text` é o montador do texto (`build_escpos` de main.rs); fica do
@@ -652,7 +656,7 @@ mod tests {
         let bytes = build_escpos_graphic(SAMPLE, 48, 9.0).unwrap();
         assert_eq!(&bytes[0..2], &[0x1B, 0x40]);
         assert!(bytes.windows(4).any(|w| w == [0x1D, 0x76, 0x30, 0x00]));
-        assert_eq!(&bytes[bytes.len() - 4..], &[0x1D, 0x56, 0x42, 0x00]);
+        assert_eq!(&bytes[bytes.len() - 6..], &ESCPOS_CUT);
     }
 
     #[test]
@@ -919,7 +923,7 @@ mod tests {
         assert_eq!(&bytes[0..2], &[0x1B, 0x40]);
         assert!(bytes.windows(4).any(|w| w == [0x1D, 0x76, 0x30, 0x00]));
         // UMA chamada = UM corte no fim: cada via do cupom sai com o seu.
-        assert_eq!(&bytes[bytes.len() - 4..], &[0x1D, 0x56, 0x42, 0x00]);
+        assert_eq!(&bytes[bytes.len() - 6..], &ESCPOS_CUT);
     }
 
     /// As alturas das faixas `GS v 0` seguidas no começo de `bytes` (para no 1º byte que não abre
@@ -1166,6 +1170,7 @@ mod tests {
         esperado.extend_from_slice(&ESCPOS_FEED_AND_CUT);
         assert_eq!(bytes, esperado);
         assert_eq!(bytes.windows(3).filter(|w| *w == [0x1D, 0x56, 0x42]).count(), 1);
+        assert_eq!(bytes.windows(2).filter(|w| *w == [0x1B, 0x6D]).count(), 1);
         // O mesmo conteúdo sem as quebras do fim dá os mesmos bytes (é o que o celular manda).
         assert_eq!(escpos_text_with_qr("PEDIDO #0305\nTOTAL", Some(&m), 32, texto), bytes);
     }

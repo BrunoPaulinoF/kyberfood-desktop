@@ -71,6 +71,7 @@
       {
         "label": "main",
         "fullscreen": false,
+        "maximized": true,
         "resizable": true,
         "title": "KyberFood Impressora",
         "width": 1200,

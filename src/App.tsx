@@ -10,6 +10,15 @@ import {
   type ClockSkewNotice,
 } from './clock-skew';
 import { orderDisplayNumber } from './order-display';
+import { NoticeBar } from './components/NoticeBar';
+import { ResetPrinterModal } from './components/ResetPrinterModal';
+import {
+  describeResetOutcome,
+  orderDocLabel,
+  planResetReprints,
+  readPrinterResetReport,
+  type ResetOutcome,
+} from './printer-reset';
 import { decideSimplePrinter, textOnlyColumns } from './printer-driver';
 import {
   COURIER_LIST_DEADLINE_MS,
@@ -88,7 +97,8 @@ import {
   LogOut,
   CheckCircle2,
   AlertTriangle,
-  Loader2
+  Loader2,
+  Wrench
 } from 'lucide-react';
 import { invoke } from '@tauri-apps/api/tauri';
 import {
@@ -105,6 +115,7 @@ import {
 } from './credential-vault';
 import { onSessionUnlockedLate, sessionVaultStorage } from './session-vault';
 import { createLoopGate, DeadlineError, shareInFlight, withDeadline } from './burst-guard';
+import { isRealtimeLiveStatus, ORDERS_POLL_TICK_MS, shouldPollOrdersNow } from './poll-cadence';
 import { getVersion } from '@tauri-apps/api/app';
 import { open as openExternal } from '@tauri-apps/api/shell';
 import { checkUpdate, installUpdate } from '@tauri-apps/api/updater';
@@ -495,7 +506,7 @@ function savePanelAutoPrint(storeId: string, enabled: boolean) {
   try {
     localStorage.setItem(`${PANEL_AUTO_PRINT_STORAGE_KEY}.${storeId}`, enabled ? 'on' : 'off');
   } catch {
-    /* sem disco vale a resposta do heartbeat, que chega a cada 30s */
+    /* sem disco vale a resposta do heartbeat, que chega a cada 60s */
   }
 }
 
@@ -521,7 +532,7 @@ function savePanelStations(storeId: string, stations: PrintStation[]) {
     if (stations.length === 0) localStorage.removeItem(key);
     else localStorage.setItem(key, JSON.stringify(stations));
   } catch {
-    /* sem disco vale a resposta do heartbeat, que chega a cada 30s */
+    /* sem disco vale a resposta do heartbeat, que chega a cada 60s */
   }
 }
 
@@ -529,7 +540,7 @@ function savePanelStations(storeId: string, stations: PrintStation[]) {
  * QR DO ENTREGADOR guardado em DISCO, pelo mesmo motivo das duas chaves acima: ao abrir o app
  * com pedidos na fila, as comandas pendentes sairiam ANTES de o heartbeat responder, sem o QR.
  * Só o 'on' gravado liga; disco ilegível ou chave nunca vista = SEM QR, a comanda de sempre. O
- * heartbeat seguinte (30 s) corrige nos dois sentidos (inclusive a roteirização desligada).
+ * heartbeat seguinte (60 s) corrige nos dois sentidos (inclusive a roteirização desligada).
  */
 const PANEL_DELIVERY_QR_STORAGE_KEY = 'kyberfood.desktop.deliveryQr';
 
@@ -547,7 +558,7 @@ function savePanelDeliveryQr(storeId: string, enabled: boolean) {
     if (enabled) localStorage.setItem(key, 'on');
     else localStorage.removeItem(key);
   } catch {
-    /* sem disco vale a resposta do heartbeat, que chega a cada 30s */
+    /* sem disco vale a resposta do heartbeat, que chega a cada 60s */
   }
 }
 
@@ -572,7 +583,7 @@ function savePanelSimplePrinter(storeId: string, simple: boolean | undefined) {
   try {
     localStorage.setItem(`${PANEL_SIMPLE_PRINTER_STORAGE_KEY}.${storeId}`, simple ? 'on' : 'off');
   } catch {
-    /* sem disco vale a resposta do heartbeat, que chega a cada 30s */
+    /* sem disco vale a resposta do heartbeat, que chega a cada 60s */
   }
 }
 
@@ -1472,10 +1483,11 @@ const AUTH_STORAGE_KEY = 'kyberfood.desktop.auth';
 
 /**
  * Cadência do heartbeat. O servidor dá a loja como offline após 5 min sem batida
- * (DESKTOP_PRESENCE_GRACE_MS, em src/lib/store-availability.ts do app web), então 30s
- * significa 10 batidas de folga antes de a IA parar de atender.
+ * (DESKTOP_PRESENCE_GRACE_MS, em src/lib/store-availability.ts do app web), então 60s
+ * ainda deixa 5 batidas de folga. Era 30s até 18/12/2026: a proteção da Hostinger barrou por
+ * IP lojas que chamavam o site demais no almoço (ver `poll-cadence.ts`).
  */
-const HEARTBEAT_INTERVAL_MS = 30_000;
+const HEARTBEAT_INTERVAL_MS = 60_000;
 /**
  * Intervalo MÍNIMO entre duas batidas que não são retentativa. Foco, volta da internet, volta
  * da aba, detector de suspensão e o efeito sendo remontado podem disparar batidas seguidas; no
@@ -1794,6 +1806,8 @@ function App() {
   // nenhuma — foi assim que a Leley Sorvetes Tanabi passou dois dias sem imprimir
   // (05/09/2026, um clique em "Sair da conta" às 17:27; ninguém percebeu).
   const [confirmLogout, setConfirmLogout] = useState(false);
+  // Janela do "Destravar impressora" (confirma, roda e mostra o resultado).
+  const [showResetPrinter, setShowResetPrinter] = useState(false);
   // Relogin automático em andamento: mostra "Reconectando…" em vez da tela de login, para
   // ninguém achar que precisa digitar a senha (e para o app não parecer deslogado).
   const [reconnecting, setReconnecting] = useState(false);
@@ -1868,6 +1882,13 @@ function App() {
    */
   const activeOrdersRef = useRef<Map<string, Order>>(new Map());
   const ordersSyncRef = useRef<OrdersSyncState>({ storeId: '', cursor: null, lastFullAt: 0 });
+  /**
+   * O realtime de pedidos está entregando (canal `SUBSCRIBED`)? Com ele vivo, a busca de pedidos
+   * pelo site espaça para 60 s (`poll-cadence.ts`). Nasce `false`: até conectar, 10 s.
+   */
+  const ordersRealtimeLiveRef = useRef(false);
+  /** Quando saiu a última busca de pedidos do laço periódico (relógio do PC, só para espaçar). */
+  const lastOrdersPollAtRef = useRef(0);
   /**
    * Contexto da fila de comandas: a loja e desde quando ESTA instalação a mantém.
    *
@@ -2123,7 +2144,7 @@ function App() {
   //
   // Este heartbeat NÃO é mais só cosmético: é ele que mantém a IA atendendo no WhatsApp
   // (o servidor considera a loja offline após 5 min sem batida). Por isso ele bate a cada
-  // 30s — 10 batidas de folga —, tem retentativa curta em caso de falha, volta a bater
+  // 60s — 5 batidas de folga —, tem retentativa curta em caso de falha, volta a bater
   // assim que a máquina acorda ou a rede retorna, e o resultado vira um selo na tela.
   useEffect(() => {
     if (!isAuthenticated || !store) return;
@@ -2206,7 +2227,7 @@ function App() {
         // Sem batida confirmada não há sinal: o "saiu" segue o de hoje até a próxima resposta.
         routingSignalRef.current = null;
         if (cancelled) return;
-        // Backoff curto (5s, 10s, 20s) DENTRO do ciclo de 30s: um soluço de rede não pode
+        // Backoff curto (5s, 10s, 20s) DENTRO do ciclo de 60s: um soluço de rede não pode
         // derrubar a IA por engano. Esgotadas as tentativas, só acende o aviso na tela — o
         // intervalo continua batendo, então o app se recupera sozinho quando a rede volta.
         if (attempt < 2) {
@@ -2222,7 +2243,7 @@ function App() {
     const beatNow = () => sendHeartbeat();
 
     beatNow();
-    // A cada 30s: mantém o status "conectado" e sincroniza a config de impressão.
+    // A cada 60s: mantém o status "conectado" e sincroniza a config de impressão.
     const interval = setInterval(beatNow, HEARTBEAT_INTERVAL_MS);
     // Voltar de suspensão do PC ou de queda de rede: bate na hora em vez de esperar o
     // próximo tick — é justamente o momento em que a IA está parada esperando o app.
@@ -2515,8 +2536,16 @@ function App() {
     // A memória do polling é por loja: a primeira volta pede a lista inteira.
     activeOrdersRef.current = new Map();
     ordersSyncRef.current = { storeId: store.id, cursor: null, lastFullAt: 0 };
+    lastOrdersPollAtRef.current = Date.now();
     syncFromServer(store.id);
-    const interval = setInterval(() => syncFromServer(store.id), 10 * 1000);
+    // Tique de 10 s, mas com o realtime de pedidos vivo a busca só sai de 60 em 60 s
+    // (`poll-cadence.ts`): é ela que mais chama o site, e a Hostinger barra o IP que exagera.
+    const interval = setInterval(() => {
+      const now = Date.now();
+      if (!shouldPollOrdersNow(now, lastOrdersPollAtRef.current, ordersRealtimeLiveRef.current)) return;
+      lastOrdersPollAtRef.current = now;
+      syncFromServer(store.id);
+    }, ORDERS_POLL_TICK_MS);
     return () => clearInterval(interval);
   }, [isAuthenticated, store, syncFromServer]);
 
@@ -2628,9 +2657,13 @@ function App() {
           }
         )
         .subscribe((status) => {
+          if (disposed) return;
+          // Só com o canal VIVO a busca de segurança espaça para 60 s; qualquer outro status
+          // (erro, estouro, fechado) volta para 10 s na hora.
+          ordersRealtimeLiveRef.current = isRealtimeLiveStatus(status);
           // Ao (re)conectar, sincroniza para recuperar o que possa ter sido
           // perdido enquanto o realtime esteve fora.
-          if (status === 'SUBSCRIBED' && !disposed) {
+          if (status === 'SUBSCRIBED') {
             syncFromServer(store.id);
           }
         });
@@ -2640,6 +2673,8 @@ function App() {
 
     return () => {
       disposed = true;
+      // Canal desmontado = sem realtime: a busca volta para 10 s até o próximo SUBSCRIBED.
+      ordersRealtimeLiveRef.current = false;
       if (channel) {
         supabase.removeChannel(channel);
       }
@@ -3109,6 +3144,11 @@ function App() {
       // QR DO ENTREGADOR NO MODO TEXTO: a matriz vai ao comando NOVO (texto + QR + UM corte).
       // Sem QR (toda loja sem a chave) a chamada é a de sempre, `print_receipt`, byte a byte.
       const receiptQr = receiptLayout ? null : receiptDeliveryQrModules(order, cfg);
+      // ETIQUETA DO PEDIDO no nome do documento da fila do Windows: é por ela que o
+      // "Destravar impressora" sabe de qual pedido era a comanda que ficou presa (./printer-reset.ts).
+      // O teste (id sentinela) sai sem etiqueta e nunca é reimpresso.
+      const docLabel = orderDocLabel(order.id);
+      const labelArg = docLabel ? { docLabel } : {};
 
       // UMA CHAMADA POR VIA: o build_escpos do Rust corta o papel no fim de cada impressão, e
       // o texto repetido numa chamada só sairia como uma tira única para alguém rasgar no meio.
@@ -3122,6 +3162,7 @@ function App() {
               fallbackContent: receiptText,
               width: cfg.paperWidth,
               fontSize: FONT_SIZE_PT[cfg.fontSize],
+              ...labelArg,
             });
           } else if (receiptQr) {
             await invoke('print_receipt_with_qr', {
@@ -3130,6 +3171,7 @@ function App() {
               width: cfg.paperWidth,
               fontSize: FONT_SIZE_PT[cfg.fontSize],
               qr: receiptQr,
+              ...labelArg,
             });
           } else {
             await invoke('print_receipt', {
@@ -3138,6 +3180,7 @@ function App() {
               width: cfg.paperWidth,
               fontSize: FONT_SIZE_PT[cfg.fontSize],
               ...(textOnly ? { plainText: true } : {}),
+              ...labelArg,
             });
           }
         } catch (err) {
@@ -3532,6 +3575,64 @@ function App() {
    * Devolve a mensagem a mostrar na tela: `ok` diz o que saiu no papel (é assim que ele sabe
    * o que procurar), o erro diz o que conferir.
    */
+  /**
+   * DESTRAVAR A IMPRESSORA (botão da tela inicial e do aviso de falha). Limpa a fila do Windows
+   * das impressoras DESTE computador (caixa e setores) e manda de novo as comandas do KyberFood
+   * que estavam presas nela — a decisão é de `./printer-reset.ts`. A reimpressão é a de sempre
+   * (`printOrder` com `copies`): não mexe na lista de impressos nem nas vias de setor.
+   * Pedido que nunca chegou a entrar na fila não passa por aqui: a busca abaixo o imprime.
+   */
+  // `purgeAll` (segunda tentativa, botão "Apagar tudo da fila"): apaga também os documentos de
+  // outros programas. Sem ele, esses documentos não são apagados — o Windows os imprime de novo.
+  const resetPrinter = async (purgeAll = false): Promise<{ ok: boolean; message: string; canPurgeAll?: boolean }> => {
+    const current = settingsRef.current;
+    const printers = Array.from(new Set(
+      [current.selectedPrinter, ...Object.values(current.stationPrinters || {})]
+        .filter((name): name is string => typeof name === 'string' && name.trim() !== ''),
+    ));
+    if (printers.length === 0) {
+      return { ok: false, message: 'Nenhuma impressora escolhida. Abra "Impressão e Som" e escolha a impressora.' };
+    }
+    const outcome: ResetOutcome = { removed: 0, restarted: 0, remaining: 0, reprinted: [], failed: [], skipped: 0, errors: [] };
+    const labels: string[] = [];
+    for (const printerName of printers) {
+      try {
+        const report = readPrinterResetReport(await invoke('reset_printer', { printerName, ...(purgeAll ? { purgeAll: true } : {}) }));
+        outcome.removed += report.removed;
+        outcome.restarted += report.restarted;
+        outcome.remaining += report.remaining;
+        labels.push(...report.unprintedLabels);
+      } catch (err) {
+        console.error('Erro ao destravar a impressora:', printerName, err);
+        outcome.errors.push(`"${printerName}"`);
+      }
+    }
+    const openOrders = new Map<string, number | null>();
+    for (const [id, order] of activeOrdersRef.current) openOrders.set(id.toLowerCase(), receiptReferenceTime(order));
+    const plan = planResetReprints({
+      labels,
+      openOrders,
+      maxCopies: normalizePrintCopies(printConfigRef.current.copies),
+      now: Date.now(),
+    });
+    outcome.skipped = plan.skipped;
+    for (const item of plan.reprints) {
+      const order = Array.from(activeOrdersRef.current.values()).find((o) => o.id.toLowerCase() === item.orderId);
+      if (!order || !orderItemsLoaded(order)) {
+        outcome.skipped += 1;
+        continue;
+      }
+      const ok = await printOrder(order, { copies: item.copies, silent: true });
+      (ok ? outcome.reprinted : outcome.failed).push(`#${orderDisplayNumber(order)}`);
+    }
+    // O que nunca entrou na fila (a impressora recusou) sai pela busca de sempre, já.
+    if (store) void syncFromServer(store.id);
+    const result = describeResetOutcome(outcome);
+    if (result.ok) setPrintError(null);
+    // Depois do "apagar tudo" não há terceira tentativa a oferecer.
+    return purgeAll ? { ...result, canPurgeAll: false } : result;
+  };
+
   // `deliveryQr`: o TESTE DO QR DO ENTREGADOR pedido pelo painel (job `delivery_qr_test`). O
   // pedido de teste já é de ENTREGA, então a mesma comanda sai com o QR (código TESTE).
   const printTestReceipt = async (
@@ -4320,14 +4421,17 @@ function App() {
   }
 
   return (
-    <div className="min-h-screen bg-gray-900 text-white">
+    // TELA INTEIRA EM COLUNA: cabeçalho e avisos no topo (os avisos rolam sozinhos se forem
+    // muitos) e o conteúdo ocupa o que sobra, com rolagem PRÓPRIA. Antes a página inteira
+    // crescia além da janela e um aviso comprido empurrava os botões para fora da tela.
+    <div className="h-screen flex flex-col overflow-hidden bg-gray-900 text-white">
       {/* Header */}
-      <header className="bg-gray-800 border-b border-gray-700 px-6 py-4">
-        <div className="flex items-center justify-between">
-          <div className="flex items-center gap-4">
-            <h1 className="text-xl font-bold text-orange-500">KyberFood Impressora</h1>
-            <span className="text-gray-400">|</span>
-            <span className="text-gray-300">{store?.name}</span>
+      <header className="shrink-0 bg-gray-800 border-b border-gray-700 px-4 sm:px-6 py-3">
+        <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2">
+          <div className="flex min-w-0 flex-1 items-center gap-3">
+            <h1 className="text-xl font-bold text-orange-500 whitespace-nowrap">KyberFood Impressora</h1>
+            <span className="text-gray-600">|</span>
+            <span className="min-w-0 truncate text-gray-300" title={store?.name}>{store?.name}</span>
 
             {/* Versão SEMPRE visível e clicável. Antes o app não dizia em que versão
                 estava, então não havia como conferir se um ajuste recente já tinha
@@ -4337,7 +4441,7 @@ function App() {
               onClick={() => checkForUpdate(true)}
               disabled={updateCheck.state === 'checking' || updateCheck.state === 'installing'}
               title="Clique para verificar se há atualização do app"
-              className={`flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-xs font-medium transition disabled:cursor-wait ${
+              className={`flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-full border px-2.5 py-1 text-xs font-medium transition disabled:cursor-wait ${
                 updateCheck.state === 'up-to-date'
                   ? 'border-green-600 bg-green-600/20 text-green-300'
                   : updateCheck.state === 'error'
@@ -4367,13 +4471,13 @@ function App() {
                       : `v${appVersion || '—'}${APP_FLAVOR_LABEL}`}
             </button>
           </div>
-          
-          <div className="flex items-center gap-4">
+
+          <div className="flex flex-wrap items-center justify-end gap-2 sm:gap-3">
             {/* Selo da trava de presença. Fica SEMPRE visível: o app aberto é o que
                 mantém a IA atendendo no WhatsApp, então o lojista precisa enxergar essa
                 relação na tela onde ele opera — e não descobrir pelo silêncio. */}
             <div
-              className={`flex items-center gap-2 rounded-full px-3 py-1 text-sm font-medium border ${
+              className={`flex shrink-0 items-center gap-2 whitespace-nowrap rounded-full px-3 py-1 text-sm font-medium border ${
                 heartbeatFailing
                   ? 'bg-yellow-600/20 border-yellow-600 text-yellow-300'
                   : aiServing
@@ -4401,7 +4505,7 @@ function App() {
               <div className="flex items-center gap-1 bg-orange-600/20 border border-orange-600 rounded-full pl-3 pr-1 py-1">
                 <button
                   onClick={handleUpdateClick}
-                  className="flex items-center gap-2 text-orange-300 hover:text-orange-200 font-medium text-sm"
+                  className="flex items-center gap-2 whitespace-nowrap text-orange-300 hover:text-orange-200 font-medium text-sm"
                   title={updateInfo.notes || `Baixar a versão ${updateInfo.version}`}
                 >
                   <Download className="w-4 h-4" />
@@ -4437,100 +4541,120 @@ function App() {
             {/* Settings button */}
             <button
               onClick={() => setShowSettings(!showSettings)}
-              className="p-2 hover:bg-gray-700 rounded-lg"
+              className="flex shrink-0 items-center gap-2 rounded-lg border border-gray-600 px-3 py-1.5 text-sm text-gray-200 hover:bg-gray-700"
               title="Configurações"
             >
-              <Settings className="w-5 h-5" />
+              <Settings className="w-4 h-4" />
+              Configurações
             </button>
           </div>
         </div>
       </header>
 
-      {/* Relógio do computador errado: explica por que o app pode cair e não mostrar pedidos. */}
-      {clockNotice && (
-        <div className="px-6 pt-3">
-          <ClockSkewWarning notice={clockNotice} />
-        </div>
-      )}
-
-      {/* Aviso de impressão (o app fica na bandeja; erro só no console passa batido) */}
-      {printError && (
-        <div className="bg-red-900/60 border-b border-red-500 text-red-200 px-6 py-2 flex items-center justify-between text-sm">
-          <span className="flex items-center gap-2">
-            <Printer className="w-4 h-4" />
-            {printError}
-          </span>
-          <div className="flex items-center gap-2">
-            <button
-              onClick={() => { setPrintError(null); setShowSettings(true); }}
-              className="bg-red-600 hover:bg-red-700 text-white font-medium px-3 py-1 rounded-lg"
-            >
-              Abrir Configurações
-            </button>
-            <button
-              onClick={() => setPrintError(null)}
-              className="p-1 hover:bg-red-800 rounded-full"
-              title="Fechar aviso"
-            >
-              <X className="w-4 h-4" />
-            </button>
+      {/* AVISOS. Cada um quebra a linha em vez de espremer o botão (`NoticeBar`), e a área
+          toda tem teto de altura: muitos avisos rolam aqui dentro, sem tirar o resto da tela. */}
+      <div className="shrink-0 max-h-[45vh] overflow-y-auto">
+        {/* Relógio do computador errado: explica por que o app pode cair e não mostrar pedidos. */}
+        {clockNotice && (
+          <div className="px-4 sm:px-6 pt-3">
+            <ClockSkewWarning notice={clockNotice} />
           </div>
-        </div>
-      )}
+        )}
 
-      {/* IMPRESSORAS POR SETOR: cadastro do painel sem impressora escolhida neste computador. */}
-      {stationsWithoutChoice.length > 0 && (
-        <div className="bg-amber-900/60 border-b border-amber-500 text-amber-100 px-6 py-2 flex items-center justify-between text-sm">
-          <span className="flex items-center gap-2">
-            <Printer className="w-4 h-4" />
-            Escolha a impressora de: {stationsWithoutChoice.map((station) => station.name).join(', ')}. Enquanto isso, esses itens saem só no pedido completo do caixa.
-          </span>
-          <button
-            onClick={() => setShowSettings(true)}
-            className="bg-amber-600 hover:bg-amber-700 text-white font-medium px-3 py-1 rounded-lg"
+        {/* Aviso de impressão (o app fica na bandeja; erro só no console passa batido) */}
+        {printError && (
+          <NoticeBar
+            tone="red"
+            icon={<Printer className="w-4 h-4" />}
+            actions={
+              <>
+                <button
+                  onClick={() => setShowResetPrinter(true)}
+                  className="flex items-center gap-1.5 bg-red-600 hover:bg-red-700 text-white font-medium px-3 py-1 rounded-lg"
+                >
+                  <Wrench className="w-4 h-4" />
+                  Destravar impressora
+                </button>
+                <button
+                  onClick={() => { setPrintError(null); setShowSettings(true); }}
+                  className="border border-red-400/60 hover:bg-red-800 text-red-100 font-medium px-3 py-1 rounded-lg"
+                >
+                  Abrir Configurações
+                </button>
+                <button
+                  onClick={() => setPrintError(null)}
+                  className="p-1 hover:bg-red-800 rounded-full"
+                  title="Fechar aviso"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </>
+            }
           >
-            Abrir Configurações
-          </button>
-        </div>
-      )}
+            {printError}
+          </NoticeBar>
+        )}
 
-      {/* CUPOM FISCAL: o que impede ESTE computador de imprimir (só na loja com a nota ligada).
-          Fixo, uma vez — sem notificação. Sem escolha, este PC não imprime (o painel cobre). */}
-      {fiscalPrintEnabled && (fiscalPrintChoiceMissing || fiscalPrinterMissing || (settings.fiscalPrintHere === true && fiscalNotice)) && (
-        <div className="bg-amber-900/60 border-b border-amber-500 text-amber-100 px-6 py-2 flex items-center justify-between text-sm">
-          <span className="flex items-center gap-2">
-            <Printer className="w-4 h-4" />
+        {/* IMPRESSORAS POR SETOR: cadastro do painel sem impressora escolhida neste computador. */}
+        {stationsWithoutChoice.length > 0 && (
+          <NoticeBar
+            tone="amber"
+            icon={<Printer className="w-4 h-4" />}
+            actions={
+              <button
+                onClick={() => setShowSettings(true)}
+                className="bg-amber-600 hover:bg-amber-700 text-white font-medium px-3 py-1 rounded-lg"
+              >
+                Abrir Configurações
+              </button>
+            }
+          >
+            Escolha a impressora de: {stationsWithoutChoice.map((station) => station.name).join(', ')}. Enquanto isso, esses itens saem só no pedido completo do caixa.
+          </NoticeBar>
+        )}
+
+        {/* CUPOM FISCAL: o que impede ESTE computador de imprimir (só na loja com a nota ligada).
+            Fixo, uma vez — sem notificação. Sem escolha, este PC não imprime (o painel cobre). */}
+        {fiscalPrintEnabled && (fiscalPrintChoiceMissing || fiscalPrinterMissing || (settings.fiscalPrintHere === true && fiscalNotice)) && (
+          <NoticeBar
+            tone="amber"
+            icon={<Printer className="w-4 h-4" />}
+            actions={
+              <button
+                onClick={() => setShowSettings(true)}
+                className="bg-amber-600 hover:bg-amber-700 text-white font-medium px-3 py-1 rounded-lg"
+              >
+                Abrir Configurações
+              </button>
+            }
+          >
             {fiscalPrintChoiceMissing
               ? FISCAL_BLOCK_NOTICES.not_chosen
               : fiscalPrinterMissing
                 ? FISCAL_BLOCK_NOTICES.no_printer
                 : fiscalNotice}
-          </span>
-          <button
-            onClick={() => setShowSettings(true)}
-            className="bg-amber-600 hover:bg-amber-700 text-white font-medium px-3 py-1 rounded-lg"
-          >
-            Abrir Configurações
-          </button>
-        </div>
-      )}
+          </NoticeBar>
+        )}
 
-      {/* Aviso ao mudar status (rede/conflito/Saipos) — o botão não some em silêncio */}
-      {actionError && (
-        <div className="bg-amber-900/60 border-b border-amber-500 text-amber-100 px-6 py-2 flex items-center justify-between text-sm">
-          <span className="flex items-center gap-2">
-            <RefreshCw className="w-4 h-4" />
-            {actionError}
-          </span>
-          <button
-            onClick={() => setActionError(null)}
-            className="p-1 hover:bg-amber-800 rounded-full"
-            title="Fechar aviso"
+        {/* Aviso ao mudar status (rede/conflito/Saipos) — o botão não some em silêncio */}
+        {actionError && (
+          <NoticeBar
+            tone="amber"
+            icon={<RefreshCw className="w-4 h-4" />}
+            actions={
+              <button
+                onClick={() => setActionError(null)}
+                className="p-1 hover:bg-amber-800 rounded-full"
+                title="Fechar aviso"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            }
           >
-            <X className="w-4 h-4" />
-          </button>
-        </div>
-      )}
+            {actionError}
+          </NoticeBar>
+        )}
+      </div>
 
       {!SHOW_ORDER_MANAGEMENT && (
         <StatusPanel
@@ -4539,12 +4663,13 @@ function App() {
           printingOffByPanel={!panelAutoPrint}
           lastOrderInfo={lastOrderInfo}
           onOpenSettings={() => setShowSettings(true)}
+          onResetPrinter={() => setShowResetPrinter(true)}
           onLogout={() => setConfirmLogout(true)}
         />
       )}
 
       {SHOW_ORDER_MANAGEMENT && (
-      <main className="flex h-[calc(100vh-73px)]">
+      <main className="flex flex-1 min-h-0">
         {/* New Orders Queue */}
         <div className="w-96 bg-gray-800 border-r border-gray-700 overflow-y-auto">
           <div className="p-4 border-b border-gray-700">
@@ -4677,6 +4802,15 @@ function App() {
             if (courierAsk.courier) void sendCourierRequest(courierAsk, courierAsk.courier, answer);
           }}
           onCancel={() => cancelCourierAsk(courierAsk)}
+        />
+      )}
+
+      {/* Destravar impressora: confirma (apaga a fila do Windows), roda e diz o que fez. */}
+      {showResetPrinter && (
+        <ResetPrinterModal
+          printerName={settings.selectedPrinter}
+          onRun={resetPrinter}
+          onClose={() => setShowResetPrinter(false)}
         />
       )}
 
@@ -4928,8 +5062,8 @@ function LoginScreen({
   const [password, setPassword] = useState(() => prefill?.password ?? '');
 
   return (
-    <div className="min-h-screen bg-gray-900 flex items-center justify-center">
-      <div className="bg-gray-800 p-8 rounded-xl w-96">
+    <div className="min-h-screen bg-gray-900 flex items-center justify-center p-4">
+      <div className="bg-gray-800 p-6 sm:p-8 rounded-xl w-full max-w-sm">
         <h1 className="text-2xl font-bold text-center mb-6 text-orange-500">KyberFood Impressora</h1>
 
         {clockNotice && (
@@ -4939,7 +5073,7 @@ function LoginScreen({
         )}
         
         {error && (
-          <div className="bg-red-900/50 border border-red-500 text-red-200 p-3 rounded-lg mb-4">
+          <div className="bg-red-900/50 border border-red-500 text-red-200 p-3 rounded-lg mb-4 break-words">
             {error}
           </div>
         )}
@@ -5380,7 +5514,7 @@ function SettingsModal({
           alcance. ESPELHA o padrão de src/components/ui/Modal.tsx no web (max-h + flex-col +
           corpo com overflow-y-auto). Os botões ficam FORA da área que rola de propósito: são
           o que a pessoa veio clicar, e rolar atrás deles é o defeito que isto conserta. */}
-      <div className="bg-gray-800 rounded-xl w-full max-w-[450px] max-h-[90vh] flex flex-col">
+      <div className="bg-gray-800 rounded-xl w-full max-w-xl max-h-[90vh] flex flex-col">
         <h2 className="text-xl font-bold px-6 pt-6 pb-4 shrink-0">Configurações</h2>
 
         <div className="space-y-6 flex-1 overflow-y-auto px-6 pb-6">
@@ -5485,7 +5619,7 @@ function SettingsModal({
                   // faria o lojista ler "funcionou" sobre a impressora que ele acabou de deixar.
                   setTestResult(null);
                 }}
-                className="flex-1 bg-gray-700 border border-gray-600 rounded-lg px-3 py-2 text-white focus:border-orange-500 focus:outline-none"
+                className="flex-1 min-w-0 bg-gray-700 border border-gray-600 rounded-lg px-3 py-2 text-white focus:border-orange-500 focus:outline-none"
                 disabled={loadingPrinters}
               >
                 <option value="">Selecione uma impressora</option>
@@ -5551,7 +5685,7 @@ function SettingsModal({
                 ) : (
                   <AlertTriangle className="w-5 h-5 flex-shrink-0 mt-0.5" />
                 )}
-                <span>{testResult.message}</span>
+                <span className="min-w-0 break-words">{testResult.message}</span>
               </div>
             )}
 
@@ -5593,7 +5727,7 @@ function SettingsModal({
                 ) : (
                   <AlertTriangle className="w-5 h-5 flex-shrink-0 mt-0.5" />
                 )}
-                <span>{simpleResult.message}</span>
+                <span className="min-w-0 break-words">{simpleResult.message}</span>
               </div>
             )}
           </div>
@@ -5625,7 +5759,7 @@ function SettingsModal({
                         <select
                           value={value}
                           onChange={(e) => setStationPrinter(station.id, e.target.value)}
-                          className="flex-1 bg-gray-700 border border-gray-600 rounded-lg px-3 py-2 text-white focus:border-orange-500 focus:outline-none"
+                          className="flex-1 min-w-0 bg-gray-700 border border-gray-600 rounded-lg px-3 py-2 text-white focus:border-orange-500 focus:outline-none"
                           disabled={loadingPrinters}
                         >
                           <option value={STATION_PRINTER_UNSET}>Escolha uma impressora</option>
@@ -5682,14 +5816,14 @@ function SettingsModal({
               mantém a conta; o usuário só sai clicando aqui. Fica DENTRO da área que rola:
               a ação principal do modal é salvar, e o "Sair da conta" disputando o rodapé
               fixo com ela poria o botão mais destrutivo do app ao lado do mais usado. */}
-          <div className="border-t border-gray-700 pt-4 flex items-center justify-between">
-            <div className="text-sm">
+          <div className="border-t border-gray-700 pt-4 flex items-center justify-between gap-3">
+            <div className="text-sm min-w-0">
               <p className="text-gray-500 text-xs">Conta conectada</p>
-              <p className="text-gray-200 font-medium">{store.name}</p>
+              <p className="text-gray-200 font-medium truncate">{store.name}</p>
             </div>
             <button
               onClick={onLogout}
-              className="flex items-center gap-2 text-sm text-red-300 hover:text-red-200 border border-red-500/40 hover:border-red-500 px-3 py-2 rounded-lg"
+              className="flex shrink-0 items-center gap-2 text-sm text-red-300 hover:text-red-200 border border-red-500/40 hover:border-red-500 px-3 py-2 rounded-lg"
               title="Sair da conta"
             >
               <LogOut className="w-4 h-4" />

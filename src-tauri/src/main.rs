@@ -191,8 +191,13 @@ fn build_escpos(content: &str, font_pt: f64) -> Vec<u8> {
 
     // Avança o papel para o conteúdo sair além da lâmina antes do corte.
     bytes.extend_from_slice(b"\n\n\n\n");
-    // GS V 66 0 — corte parcial com avanço. Impressoras sem guilhotina ignoram.
+    // GUILHOTINA: dois comandos de corte, para cortar em qualquer impressora térmica.
+    // GS V 66 0 — corte parcial do ESC/POS (Epson, Elgin, Bematech...).
     bytes.extend_from_slice(&[0x1D, 0x56, 0x42, 0x00]);
+    // ESC m — o corte "antigo", que a Daruma (DR700/DR800) entende quando ignora o GS V (Cid
+    // Lanches, 18/12/2026: imprimia certo e não cortava). Quem já cortou no GS V corta de novo
+    // no MESMO ponto (o papel não andou); quem não tem guilhotina ignora os dois.
+    bytes.extend_from_slice(&[0x1B, 0x6D]);
 
     bytes
 }
@@ -203,7 +208,8 @@ fn build_escpos(content: &str, font_pt: f64) -> Vec<u8> {
 /// POR QUE: a Urmet Daruma em modo NATIVO (Cid Lanches, 28/11/2026) não fala ESC/POS — ela
 /// imprimia o "!" de cada `GS !`, o QR raster como lixo e o corte. Aqui não sai NENHUM byte de
 /// comando: nem `ESC @`, nem `ESC M`, nem `ESC E`/`GS !` (a marca de destaque é tirada e a
-/// linha sai como texto), nem `GS V` (só avanço de papel para rasgar na serrilha). O corpo
+/// linha sai como texto), nem `GS V`. No fim, só o avanço e o corte `ESC m` (a guilhotina da
+/// Daruma nativa; quem não tem guilhotina ignora e rasga na serrilha). O corpo
 /// passa pelo MESMO `to_ascii_bytes` (bytes de controle do pedido continuam virando espaço).
 fn escpos_plain_text(content: &str) -> Vec<u8> {
     let mut bytes: Vec<u8> = Vec::new();
@@ -212,8 +218,11 @@ fn escpos_plain_text(content: &str) -> Vec<u8> {
         bytes.extend_from_slice(&to_ascii_bytes(text));
         bytes.push(b'\n');
     }
-    // Sem guilhotina: o papel avança até a serrilha da tampa.
+    // O papel avança além da lâmina/serrilha da tampa.
     bytes.extend_from_slice(b"\n\n\n\n\n\n");
+    // GUILHOTINA: só o ESC m, o corte que a Daruma em modo nativo entende (o GS V ela imprimia
+    // como lixo). Nenhum outro comando entra aqui. Sem guilhotina, a impressora ignora.
+    bytes.extend_from_slice(&[0x1B, 0x6D]);
     bytes
 }
 
@@ -316,9 +325,74 @@ fn print_receipt(
     width: Option<i32>,
     font_size: Option<f64>,
     plain_text: Option<bool>,
+    doc_label: Option<String>,
 ) -> Result<(), String> {
     let _guard = lock_printing();
+    let _label = DocLabel::set(doc_label);
     print_receipt_impl(printer_name, content, width, font_size, plain_text == Some(true))
+}
+
+/// Etiqueta do documento na fila do Windows durante UMA impressão (o id do pedido). É por ela
+/// que o "Destravar impressora" (`reset_printer`) sabe de qual pedido era a comanda que ficou
+/// presa. Criada DEPOIS do cadeado e limpa no `Drop`: comanda sem etiqueta (teste, setor,
+/// fechamento) nunca herda a do pedido anterior.
+struct DocLabel;
+
+impl DocLabel {
+    fn set(label: Option<String>) -> DocLabel {
+        #[cfg(target_os = "windows")]
+        win_print::set_document_label(label);
+        #[cfg(not(target_os = "windows"))]
+        let _ = label;
+        DocLabel
+    }
+}
+
+impl Drop for DocLabel {
+    fn drop(&mut self) {
+        #[cfg(target_os = "windows")]
+        win_print::set_document_label(None);
+    }
+}
+
+/// O resultado do "Destravar impressora" de UMA impressora (ver `win_print::reset_printer`).
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PrinterResetReport {
+    found: u32,
+    removed: u32,
+    unprinted_labels: Vec<String>,
+    restarted: u32,
+    remaining: u32,
+}
+
+/// DESTRAVAR A IMPRESSORA: limpa a fila do Windows da impressora e devolve as comandas do
+/// KyberFood que estavam presas sem sair — o front reimprime. NÃO toma o cadeado da
+/// impressão de propósito: se uma impressão estiver pendurada (é o caso em que o botão é
+/// usado), esperar por ela travaria justamente o destravar.
+#[tauri::command(async)]
+fn reset_printer(printer_name: Option<String>, purge_all: Option<bool>) -> Result<PrinterResetReport, String> {
+    let printer = match printer_name {
+        Some(p) if !p.trim().is_empty() => p,
+        _ => return Err("Nenhuma impressora configurada".to_string()),
+    };
+    #[cfg(target_os = "windows")]
+    {
+        // Só o `true` explícito apaga os documentos de outros programas.
+        let report = win_print::reset_printer(&printer, purge_all == Some(true))?;
+        Ok(PrinterResetReport {
+            found: report.found,
+            removed: report.removed,
+            unprinted_labels: report.unprinted_labels,
+            restarted: report.restarted,
+            remaining: report.remaining,
+        })
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (printer, purge_all);
+        Ok(PrinterResetReport { found: 0, removed: 0, unprinted_labels: Vec::new(), restarted: 0, remaining: 0 })
+    }
 }
 
 /// UMA impressão por vez, e FORA da thread principal.
@@ -418,8 +492,10 @@ fn print_receipt_graphic(
     fallback_content: String,
     width: Option<i32>,
     font_size: Option<f64>,
+    doc_label: Option<String>,
 ) -> Result<(), String> {
     let _guard = lock_printing();
+    let _label = DocLabel::set(doc_label);
     print_receipt_graphic_impl(printer_name, layout, fallback_content, width, font_size)
 }
 
@@ -484,8 +560,10 @@ fn print_receipt_with_qr(
     width: Option<i32>,
     font_size: Option<f64>,
     qr: Option<Vec<String>>,
+    doc_label: Option<String>,
 ) -> Result<(), String> {
     let _guard = lock_printing();
+    let _label = DocLabel::set(doc_label);
     print_receipt_with_qr_impl(printer_name, content, width, font_size, qr)
 }
 
@@ -827,6 +905,8 @@ fn main() {
             // tempo — focar sem mostrar não traz nada para a tela.
             let _ = window.show();
             let _ = window.unminimize();
+            // Sempre em TELA CHEIA (maximizada) ao abrir — ver `"maximized": true` no tauri.conf.json.
+            let _ = window.maximize();
             let _ = window.set_focus();
             let _ = app.emit_all(SINGLE_INSTANCE_EVENT, ());
         }))
@@ -849,6 +929,7 @@ fn main() {
                     window.hide().unwrap();
                 } else {
                     window.show().unwrap();
+                    let _ = window.maximize();
                     window.set_focus().unwrap();
                 }
             }
@@ -862,6 +943,7 @@ fn main() {
                         window.hide().unwrap();
                     } else {
                         window.show().unwrap();
+                        let _ = window.maximize();
                         window.set_focus().unwrap();
                     }
                 }
@@ -883,6 +965,7 @@ fn main() {
             print_receipt_graphic,
             print_receipt_with_qr,
             print_fiscal_receipt,
+            reset_printer,
             renderer_alive,
             read_device_state,
             write_device_state,
