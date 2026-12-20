@@ -116,6 +116,20 @@ import {
 import { onSessionUnlockedLate, sessionVaultStorage } from './session-vault';
 import { createLoopGate, DeadlineError, shareInFlight, withDeadline } from './burst-guard';
 import { isRealtimeLiveStatus, ORDERS_POLL_TICK_MS, shouldPollOrdersNow } from './poll-cadence';
+import {
+  DIRECT_BEAT_RPC,
+  DIRECT_CALL_DEADLINE_MS,
+  DIRECT_ORDERS_POLL_RPC,
+  DIRECT_RECEIPT_PRINTED_RPC,
+  INITIAL_SITE_SYNC,
+  isDirectAuthError,
+  isReceiptMarkAccepted,
+  nextSiteSyncState,
+  readBeatReply,
+  readDirectOrdersReply,
+  shouldSyncSiteNow,
+  type SiteSyncState,
+} from './direct-db';
 import { getVersion } from '@tauri-apps/api/app';
 import { open as openExternal } from '@tauri-apps/api/shell';
 import { checkUpdate, installUpdate } from '@tauri-apps/api/updater';
@@ -1653,6 +1667,50 @@ const supabase = createClient(supabaseUrl, supabaseKey, {
   global: { fetch: fetchWithTimeout },
 });
 
+/**
+ * Chamada direta a uma função do banco, com prazo (`direct-db.ts`). Nunca lança: devolve o dado, ou
+ * `null` com `authError` quando o problema é a sessão (aí quem resolve é o relogin automático).
+ */
+async function callDirectRpc(
+  fn: string,
+  // A chamada vem pronta de quem chama, com o NOME LITERAL da função: a varredura de
+  // `browser-protected-columns.test.ts` só aceita RPC de nome fixo e da lista dela.
+  run: () => PromiseLike<{ data: unknown; error: { message?: string; code?: string } | null; status?: number }>,
+): Promise<{ data: unknown; authError: boolean }> {
+  try {
+    const { data, error, status } = await withDeadline(
+      Promise.resolve(run()),
+      DIRECT_CALL_DEADLINE_MS,
+      `banco direto (${fn})`,
+    );
+    if (error) {
+      console.warn(`Banco direto (${fn}) recusou:`, error.message || error);
+      return { data: null, authError: isDirectAuthError(error, status) };
+    }
+    return { data, authError: false };
+  } catch (err) {
+    console.warn(`Banco direto (${fn}) falhou:`, err);
+    return { data: null, authError: false };
+  }
+}
+
+/** A batida direta no banco (presença deste computador). Falha = o site assume, como sempre foi. */
+async function sendDirectBeat(
+  storeId: string,
+  deviceId: string,
+  version: string | null,
+  printerFields: Record<string, string | null>,
+): Promise<{ ok: boolean; configRev: string | null }> {
+  const reply = await callDirectRpc(DIRECT_BEAT_RPC, () => supabase.rpc('desktop_app_beat', {
+    p_store_id: storeId,
+    p_device_id: deviceId,
+    p_app_version: version,
+    // Sem impressora escolhida nada vai (o banco mantém o que já tem), como no corpo do site.
+    p_printer: Object.keys(printerFields).length > 0 ? printerFields : null,
+  }));
+  return readBeatReply(reply.data);
+}
+
 // Identidade estável desta instalação. Uma loja pode ter mais de um PC com o app aberto;
 // o servidor guarda uma linha de presença por dispositivo e considera a loja online se
 // QUALQUER um estiver batendo. Sem um id por máquina, um PC sobrescreveria o outro.
@@ -1792,6 +1850,9 @@ function App() {
   // UMA rodada por vez em cada laço (`burst-guard.ts`): rodada presa não deixa outra começar,
   // então nada se acumula para sair em rajada quando a internet volta.
   const heartbeatGateRef = useRef(createLoopGate());
+  // Quando o app foi ao SITE pela última vez e com qual impressão digital da configuração
+  // (`direct-db.ts`): a batida vai direto ao banco e o site só entra quando precisa.
+  const siteSyncRef = useRef<SiteSyncState>(INITIAL_SITE_SYNC);
   const ordersPollGateRef = useRef(createLoopGate());
   const printSweepGateRef = useRef(createLoopGate());
   const sessionCheckGateRef = useRef(createLoopGate());
@@ -2161,6 +2222,9 @@ function App() {
       return { printer_name: printerName, printer_driver: driver, printer_mode: simple ? 'text_only' : 'escpos' };
     };
 
+    // Sessão ou loja nova: a primeira batida busca a configuração no site, como sempre.
+    siteSyncRef.current = INITIAL_SITE_SYNC;
+
     const sendHeartbeat = async (attempt = 0) => {
       if (cancelled) return;
       // Trava contra rajada: batida nova (não retentativa) a menos de 5 s da anterior não sai.
@@ -2172,11 +2236,25 @@ function App() {
       }
       // Uma batida por vez: a anterior presa (esperando o token) não deixa outra começar.
       if (!heartbeatGateRef.current.tryEnter()) return;
+      // A BATIDA VAI DIRETO AO BANCO (`direct-db.ts`): é ela que mantém a loja "conectada", e não
+      // pode depender de a internet da loja alcançar o site (a Hostinger barra IP). O site só
+      // entra abaixo quando a batida direta falha, quando a configuração mudou ou de 5 em 5 min.
+      const printerFields = await heartbeatPrinterFields().catch(() => ({} as Record<string, string | null>));
+      const direct = await sendDirectBeat(store.id, getDeviceId(), appVersion || null, printerFields);
+      if (cancelled) {
+        heartbeatGateRef.current.leave();
+        return;
+      }
+      const beatAt = Date.now();
+      if (!shouldSyncSiteNow({ now: beatAt, directOk: direct.ok, configRev: direct.configRev, state: siteSyncRef.current })) {
+        setHeartbeatFailing(false);
+        heartbeatGateRef.current.leave();
+        return;
+      }
       try {
-        // Pelo cliente nativo (httpJson): é ESTE heartbeat que mantém a IA atendendo, e
-        // um bloqueio de CORS aqui deixaria a loja "offline" para o servidor sem nenhum
-        // sintoma visível — o mesmo tipo de falha silenciosa que quebrava a verificação
-        // de atualização.
+        // Pelo cliente nativo (httpJson): um bloqueio de CORS aqui deixaria a configuração de
+        // impressão parada sem nenhum sintoma visível — o mesmo tipo de falha silenciosa que
+        // quebrava a verificação de atualização.
         const res = await httpJson<{
           print_config?: unknown;
           // `mode` é a trava de presença DESTA loja ('off' | 'warn' | 'enforce'):
@@ -2192,7 +2270,7 @@ function App() {
           {
             method: 'POST',
             headers: { 'Content-Type': 'application/json', ...(await getAuthHeaders()) },
-            body: { device_id: getDeviceId(), app_version: appVersion || null, ...(await heartbeatPrinterFields()) },
+            body: { device_id: getDeviceId(), app_version: appVersion || null, ...printerFields },
           }
         );
         // 401 = o token da sessão não vale mais. Não adianta repetir a batida com ele: a
@@ -2221,12 +2299,20 @@ function App() {
         fiscalPrintEnabledRef.current = data?.fiscalPrintEnabled === true;
         setFiscalPrintEnabled(fiscalPrintEnabledRef.current);
         routingSignalRef.current = readRoutingSignal(data);
+        siteSyncRef.current = nextSiteSyncState(siteSyncRef.current, { ok: true, now: beatAt, configRev: direct.configRev });
         setHeartbeatFailing(false);
       } catch (err) {
         console.warn('Falha no heartbeat do desktop:', err);
-        // Sem batida confirmada não há sinal: o "saiu" segue o de hoje até a próxima resposta.
+        // Sem resposta do site não há sinal: o "saiu" segue o de hoje até a próxima resposta.
         routingSignalRef.current = null;
+        siteSyncRef.current = nextSiteSyncState(siteSyncRef.current, { ok: false, now: beatAt, configRev: null });
         if (cancelled) return;
+        // A batida direta entrou: a loja ESTÁ conectada. Só o site não respondeu, e ele não é
+        // martelado (a próxima ida espera `SITE_SYNC_RETRY_MS`); a configuração fica a última.
+        if (direct.ok) {
+          setHeartbeatFailing(false);
+          return;
+        }
         // Backoff curto (5s, 10s, 20s) DENTRO do ciclo de 60s: um soluço de rede não pode
         // derrubar a IA por engano. Esgotadas as tentativas, só acende o aviso na tela — o
         // intervalo continua batendo, então o app se recupera sozinho quando a rede volta.
@@ -2424,17 +2510,30 @@ function App() {
         activeOrdersRef.current = new Map();
         ordersSyncRef.current = { storeId, cursor: null, lastFullAt: 0 };
       }
-      const res = await httpJson<OrdersPollResponse>(`${apiUrl}/api/orders?storeId=${storeId}${ordersSyncQuery(ordersSyncRef.current, now)}`, {
-        headers: await getAuthHeaders(),
-      });
-      // 401 = sessão expirada. Sem o relogin o polling ficaria mudo até alguém abrir o
-      // app e digitar a senha — e é ele que garante a comanda quando o realtime falha.
-      if (res.status === 401) {
-        void reloginRef.current();
-        return;
+      // DIRETO NO BANCO PRIMEIRO (`direct-db.ts`): a função devolve o MESMO contrato do
+      // GET /api/orders, então `applyOrdersPoll` não muda. Só quando ela não serve (função ainda
+      // não publicada, erro, prazo) a busca vai pelo site, como sempre foi: a garantia da comanda
+      // não pode depender de a internet da loja alcançar o site (a Hostinger barra IP).
+      const sinceQuery = ordersSyncQuery(ordersSyncRef.current, now);
+      const directReply = await callDirectRpc(DIRECT_ORDERS_POLL_RPC, () => supabase.rpc('desktop_orders_poll', {
+        p_store_id: storeId,
+        p_updated_since: sinceQuery ? ordersSyncRef.current.cursor : null,
+      }));
+      if (directReply.authError) void reloginRef.current();
+      let data: OrdersPollResponse | null = readDirectOrdersReply<Order>(directReply.data);
+      if (!data) {
+        const res = await httpJson<OrdersPollResponse>(`${apiUrl}/api/orders?storeId=${storeId}${sinceQuery}`, {
+          headers: await getAuthHeaders(),
+        });
+        // 401 = sessão expirada. Sem o relogin o polling ficaria mudo até alguém abrir o
+        // app e digitar a senha — e é ele que garante a comanda quando o realtime falha.
+        if (res.status === 401) {
+          void reloginRef.current();
+          return;
+        }
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        data = res.data;
       }
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      const data = res.data;
       if (!data?.orders) return;
       // Resposta que chegou depois de a loja mudar (logout, troca de conta) não é desta.
       if (ordersSyncRef.current.storeId !== storeId) return;
@@ -3445,6 +3544,14 @@ function App() {
    */
   const markReceiptPrinted = async (orderId: string): Promise<void> => {
     if (!store) return;
+    // Direto no banco primeiro (`direct-db.ts`); o site é a reserva. Com o IP da loja barrado na
+    // Hostinger, era esta chamada que deixava as comandas como "não impressas" no painel.
+    const direct = await callDirectRpc(DIRECT_RECEIPT_PRINTED_RPC, () => supabase.rpc('desktop_mark_receipt_printed', {
+      p_store_id: store.id,
+      p_order_id: orderId,
+      p_device_id: getDeviceId(),
+    }));
+    if (isReceiptMarkAccepted(direct.data)) return;
     try {
       await httpJson(`${apiUrl}/api/desktop/receipt-printed?storeId=${store.id}`, {
         method: 'POST',
